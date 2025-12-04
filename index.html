@@ -1,0 +1,2691 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>2PS Tracking Status</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- SheetJS (js-xlsx) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <!-- Firebase SDK -->
+    <script type="module">
+        // --- Firebase v11 Imports ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInAnonymously, 
+            onAuthStateChanged,
+            signInWithCustomToken
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        
+        // --- Realtime Database (RTDB) ---
+        import { 
+            getDatabase, 
+            ref, 
+            set, 
+            get, 
+            onValue, 
+            push, 
+            remove, 
+            update,
+            serverTimestamp,
+            query,
+            orderByChild,
+            startAt,
+            endAt,
+            equalTo,
+            limitToLast
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-database.js";
+
+        // --- Firebase Storage (NEW) ---
+        import { 
+            getStorage, 
+            ref as storageRef, 
+            uploadBytes, 
+            getDownloadURL, 
+            deleteObject 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-storage.js";
+
+        // --- Firebase Configuration ---
+        let db, auth, storage;
+        let currentUserId = null;
+        
+        const rawAppId = typeof __app_id !== 'undefined' ? __app_id : '2ps-tracking-app';
+        const appId = rawAppId.replace(/[.#$\[\]]/g, "_");
+
+        const firebaseConfig = {
+          apiKey: "AIzaSyC11Odvfa4iy8mr6BjmaWLsElX6qG8rz68",
+          authDomain: "masternyb.firebaseapp.com",
+          databaseURL: "https://masternyb-default-rtdb.asia-southeast1.firebasedatabase.app",
+          projectId: "masternyb",
+          storageBucket: "masternyb.firebasestorage.app",
+          messagingSenderId: "383572716351",
+          appId: "1:383572716351:web:30154db03a2573bf4f018a",
+          measurementId: "G-MYZ6FP67GR"
+        };
+
+        try {
+            const app = initializeApp(firebaseConfig);
+            db = getDatabase(app); 
+            auth = getAuth(app);
+            storage = getStorage(app); // Initialize Storage
+        } catch (e) {
+            console.error("Error initializing Firebase:", e);
+            showStatusMessage("เกิดข้อผิดพลาดในการเชื่อมต่อฐานข้อมูล", "error");
+        }
+
+        // --- Authentication ---
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                currentUserId = user.uid;
+                console.log("User is signed in with uid:", currentUserId);
+                loadWorkQueues();
+                loadWorkQueuesForOperationTab();
+            } else {
+                currentUserId = null;
+                authenticateUser();
+            }
+        });
+
+        async function authenticateUser() {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                if (error.code === 'auth/custom-token-mismatch') {
+                    console.warn("Authentication Warning (Expected):", error.code); 
+                    try {
+                        await signInAnonymously(auth);
+                    } catch (anonError) {
+                        console.error("Anonymous sign-in also failed:", anonError.code);
+                    }
+                } else {
+                    console.error("Authentication Error (Unexpected):", error.code, error.message);
+                }
+            }
+        }
+        
+        if(db && auth) {
+            authenticateUser();
+        }
+
+        // --- Global Variables ---
+        let allTrackingData = []; 
+        let allDefectData = new Map(); 
+        let editingQueueId = null; 
+        let foundVehicle = null; 
+        let dashboardDataCache = null; 
+        let lastDashboardFetch = 0;
+        let currentViewingVin = null; 
+
+        // --- Utility Functions ---
+        function showStatusMessage(message, type = "success") {
+            const statusEl = document.getElementById("statusMessage");
+            if (!statusEl) return;
+
+            statusEl.textContent = message;
+            statusEl.classList.remove("bg-green-500", "bg-red-500", "bg-yellow-500", "opacity-0", "hidden");
+            
+            if (type === "success") {
+                statusEl.classList.add("bg-green-500");
+            } else if (type === "error") {
+                statusEl.classList.add("bg-red-500");
+            } else {
+                statusEl.classList.add("bg-yellow-500");
+            }
+            
+            statusEl.classList.add("opacity-100");
+
+            setTimeout(() => {
+                statusEl.classList.remove("opacity-100");
+                statusEl.classList.add("opacity-0");
+                setTimeout(() => statusEl.classList.add("hidden"), 3000);
+            }, 3000);
+        }
+
+        function showLoading(tab, isLoading) {
+            const loader = document.getElementById(`${tab}Loader`);
+            if (loader) {
+                loader.classList.toggle('hidden', !isLoading);
+            }
+        }
+        
+        // --- Connection Status Listener ---
+        function setupConnectionListener() {
+            if (!db) return;
+            const statusRef = ref(db, '.info/connected');
+            const statusEl = document.getElementById("connectionStatus");
+            const dotEl = document.getElementById("connectionDot");
+            const textEl = document.getElementById("connectionText");
+
+            if (!statusEl || !dotEl || !textEl) return;
+
+            onValue(statusRef, (snapshot) => {
+                if (snapshot.val() === true) {
+                    statusEl.classList.remove("bg-red-100", "bg-gray-100");
+                    statusEl.classList.add("bg-green-100");
+                    dotEl.classList.remove("bg-red-500", "bg-gray-400", "animate-pulse");
+                    dotEl.classList.add("bg-green-500");
+                    textEl.textContent = "เชื่อมต่อแล้ว";
+                    textEl.classList.remove("text-red-700", "text-gray-700");
+                    textEl.classList.add("text-green-700");
+                } else {
+                    statusEl.classList.remove("bg-green-100", "bg-gray-100");
+                    statusEl.classList.add("bg-red-100");
+                    dotEl.classList.remove("bg-green-500", "bg-gray-400", "animate-pulse");
+                    dotEl.classList.add("bg-red-500");
+                    textEl.textContent = "ออฟไลน์";
+                    textEl.classList.remove("text-green-700", "text-gray-700");
+                    textEl.classList.add("text-red-700");
+                }
+            }, (error) => {
+                console.error("Connection status listener error:", error);
+            });
+        }
+
+        // --- Sidebar Tab Switching ---
+        function switchTab(tabName) {
+            document.querySelectorAll('[data-tab]').forEach(tabContent => {
+                tabContent.classList.add('hidden');
+            });
+            
+            const content = document.getElementById(tabName);
+            if (content) {
+                content.classList.remove('hidden');
+            }
+
+            document.querySelectorAll('.sidebar-link').forEach(button => {
+                button.classList.remove('active', 'bg-blue-100', 'text-blue-600');
+                button.classList.add('text-gray-600', 'hover:bg-gray-100');
+            });
+            
+            const activeButton = document.querySelector(`a.sidebar-link[data-tab-name="${tabName}"]`);
+            if (activeButton) {
+                activeButton.classList.add('active', 'bg-blue-100', 'text-blue-600');
+                activeButton.classList.remove('text-gray-600', 'hover:bg-gray-100');
+            }
+            
+            if (tabName === 'dashboard') {
+                const cacheMinutes = 5;
+                if (!dashboardDataCache || (Date.now() - lastDashboardFetch > (cacheMinutes * 60 * 1000))) {
+                    generateDashboard();
+                }
+            }
+            
+            const sidebar = document.getElementById('sidebar');
+            const overlay = document.getElementById('sidebarOverlay');
+            if (sidebar && overlay) {
+                sidebar.classList.add('-translate-x-full');
+                overlay.classList.add('hidden');
+            }
+        }
+        window.switchTab = switchTab; 
+        
+        window.selectQueueFromSidebar = (queueId, queueName) => {
+            switchTab('operation');
+            const queueSelect = document.getElementById("operationQueueSelect");
+            if (queueSelect) {
+                queueSelect.value = queueId;
+                queueSelect.dispatchEvent(new Event('change'));
+                showStatusMessage(`เลือกคิวงาน: ${queueName}`, "success");
+            }
+        }
+
+        // --- Admin Tab: File Upload ---
+        async function setupAdminTab() {
+            const uploadButton = document.getElementById("uploadButton");
+            const fileInput = document.getElementById("fileInput");
+            const defectUploadButton = document.getElementById("defectUploadButton");
+            const defectFileInput = document.getElementById("defectFileInput");
+
+            if (uploadButton) {
+                uploadButton.addEventListener("click", () => handleFileUpload(fileInput, "tracking"));
+            }
+            
+            if (defectUploadButton) {
+                defectUploadButton.addEventListener("click", () => handleFileUpload(defectFileInput, "defect"));
+            }
+        }
+
+        async function handleFileUpload(inputElement, uploadType) {
+            if (!db) {
+                showStatusMessage("ฐานข้อมูลยังไม่พร้อมใช้งาน", "error");
+                return;
+            }
+
+            const file = inputElement.files[0];
+            if (!file) {
+                showStatusMessage("กรุณาเลือกไฟล์ก่อน", "error");
+                return;
+            }
+
+            const loaderId = (uploadType === "defect") ? "adminDefectLoader" : "adminLoader";
+            const statusId = (uploadType === "defect") ? "defectUploadStatus" : "uploadStatus";
+            
+            document.getElementById(loaderId).classList.remove("hidden");
+            document.getElementById(statusId).textContent = "กำลังประมวลผลไฟล์...";
+
+            try {
+                const data = await readFile(file);
+                if (!data || Object.keys(data).length === 0) {
+                    throw new Error("ไม่พบข้อมูลในไฟล์ หรือไฟล์ไม่รองรับ");
+                }
+
+                let processedCount = 0;
+                let skippedCount = 0; 
+
+                if (uploadType === "tracking") {
+                    const result = await uploadTrackingData(data, statusId); 
+                    processedCount = result.processedCount;
+                    skippedCount = result.skippedCount;
+                } else if (uploadType === "defect") {
+                    const result = await uploadDefectData(data, statusId);
+                    processedCount = result.processedCount;
+                    skippedCount = result.skippedCount;
+                }
+                
+                showStatusMessage("อัปโหลดข้อมูลสำเร็จ", "success");
+                
+                const skipMsg = skippedCount > 0 ? ` (ข้าม ${skippedCount} รายการที่มี Gate Out แล้ว)` : "";
+                document.getElementById(statusId).textContent = `อัปโหลด/อัปเดต ${processedCount} รายการสำเร็จ${skipMsg}`;
+
+            } catch (error) {
+                console.error("Upload error:", error);
+                showStatusMessage(`อัปโหลดล้มเหลว: ${error.message}`, "error");
+                document.getElementById(statusId).textContent = `เกิดข้อผิดพลาด: ${error.message}`;
+            } finally {
+                document.getElementById(loaderId).classList.add("hidden");
+                inputElement.value = ""; // Clear file input
+            }
+        }
+
+        // --- File Reading ---
+        function readFile(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (e) => {
+                    try {
+                        const data = e.target.result;
+                        const workbook = XLSX.read(data, { type: 'binary', cellDates: true });
+                        const allSheetData = {};
+                        workbook.SheetNames.forEach(sheetName => {
+                            const worksheet = workbook.Sheets[sheetName];
+                            const json = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
+                            allSheetData[sheetName] = json;
+                        });
+                        resolve(allSheetData);
+                    } catch (err) {
+                        reject(new Error("ไม่สามารถอ่านไฟล์ได้: " + err.message));
+                    }
+                };
+                reader.onerror = (e) => reject(new Error("เกิดข้อผิดพลาดในการอ่านไฟล์"));
+                reader.readAsBinaryString(file);
+            });
+        }
+        
+        // --- Header Normalization ---
+        function normalizeHeader(headerRow, mappingConfig) {
+            const normalizedMap = {};
+            const lowerHeader = headerRow.map(h => String(h || "").toLowerCase().trim());
+
+            for (const key in mappingConfig) {
+                const possibleNames = mappingConfig[key];
+                for (const name of possibleNames) {
+                    const lowerName = name.toLowerCase().trim().replace(/\s+/g, ' ');
+                    let index = lowerHeader.indexOf(lowerName);
+                    
+                    if (index === -1) {
+                         const flexibleName = lowerName.replace(/[\/\(\)]/g, ' '); 
+                         const flexibleLowerName = flexibleName.replace(/\s+/g, ' ').trim();
+                         index = lowerHeader.indexOf(flexibleLowerName);
+                    }
+                    
+                    if (index === -1) {
+                        const flexibleName = lowerName.replace(/[\/\(\)]/g, '').replace(/\s+/g, '');
+                        const foundIndex = lowerHeader.findIndex(h => (h || "").replace(/[\/\(\)]/g, '').replace(/\s+/g, '').includes(flexibleName));
+                        if(foundIndex !== -1) index = foundIndex;
+                    }
+
+                    if (index !== -1) {
+                        normalizedMap[key] = index;
+                        break; 
+                    }
+                }
+            }
+            return normalizedMap;
+        }
+
+        // --- Data Upload (Tracking) ---
+        const TRACKING_HEADERS = {
+            No: ["no"],
+            MatchTaxShuttle: ["match tax/shuttle", "match tax shuttle"],
+            Vin: ["vin", "vin no", "vin no."],
+            ModelName: ["model name"],
+            MotorNo: ["motor no.", "motor no"],
+            EngineNo: ["engine no.", "engine no"],
+            ModelCode: ["model code"],
+            Model: ["model"],
+            Color: ["color"],
+            Battery: ["battery"],
+            Company: ["company"],
+            Status: ["status"],
+            PDIDateStamp: ["pdi date stamp"],
+            REPDIDate1: ["re pdi  date #1", "re pdi date #1"],
+            REPDIDate2: ["re pdi  date #2", "re pdi date #2"],
+            REPDIDate3: ["re pdi  date #3", "re pdi date #3"],
+            REPDIDate4: ["re pdi  date #4", "re pdi date #4"],
+            REPDIDate5: ["re pdi  date #5", "re pdi date #5"],
+            REPDIDate6: ["re pdi  date #6", "re pdi date #6"],
+            REPDIDate7: ["re pdi  date #7", "re pdi date #7"],
+            REPDIDate8: ["re pdi  date #8", "re pdi date #8"],
+            OKDate: ["ok date"],
+            VinOfStatus: ["vin of status"],
+            GateInRayong: ["gate in (rayong yard)"],
+            FinalCheckDate: ["final check date"],
+            FinalStatus: ["final status"],
+            LocationYard: ["location yard"],
+            StatusTax: ["status tax"],
+            StockOfStatus: ["stock of status"],
+            GateOutTimeStamp: ["gate out time stamp"],
+            GroupingNumber: ["grouping  number", "grouping number"],
+            AllocationDate: ["allocation date"],
+            DealerCode: ["dealer code"],
+            DealerLocation: ["dealer location"],
+            TrailerLicense: ["tailer liceance", "trailer liceance"],
+            TrailerCompany: ["tailer company", "trailer company"],
+            StorageYard: ["storage yard"],
+            MoveFrom: ["move from"],
+            Transfer: ["transfer"],
+            Remark: ["remark"],
+            AgingPM: ["aging pm"],
+            PM1: ["pm1"],
+            PM2: ["pm2"],
+            PM3: ["pm3"],
+            PM4: ["pm4"],
+            PM5: ["pm5"],
+            PM6: ["pm6"],
+            PM7: ["pm7", "pm6/pm7"], 
+            PM8: ["pm8"]
+        };
+        
+        const ALL_TRACKING_KEYS = Object.keys(TRACKING_HEADERS);
+
+        async function uploadTrackingData(allSheetData, statusId) {
+            const firstSheetName = Object.keys(allSheetData)[0];
+            const data = allSheetData[firstSheetName];
+
+            if (!data || data.length < 2) { 
+                throw new Error("Sheet แรกไม่มีข้อมูล");
+            }
+
+            const headerRow = data[0];
+            const headerMap = normalizeHeader(headerRow, TRACKING_HEADERS);
+            
+            if (headerMap.Vin === undefined) {
+                throw new Error("ไม่พบคอลัมน์ 'Vin' ที่จำเป็นใน Sheet แรก");
+            }
+
+            const collectionPath = `artifacts/${appId}/public/data/2ps_tracking`;
+            let processedCount = 0; 
+            let skippedCount = 0; 
+            let updates = {}; 
+            const CHUNK_SIZE_ROWS = 500; 
+            const statusEl = document.getElementById(statusId);
+
+            const coreInfoKeys = new Set(['No', 'Vin', 'ModelName', 'MotorNo', 'EngineNo', 'ModelCode', 'Model', 'Color', 'Battery', 'Company']);
+            const allowedUpdateFields = ALL_TRACKING_KEYS.filter(key => !coreInfoKeys.has(key));
+
+            if(statusEl) statusEl.textContent = `กำลังดึงข้อมูลเดิมเพื่อตรวจสอบสถานะ Gate Out...`;
+            const allDataRef = ref(db, collectionPath);
+            const allDataSnap = await get(allDataRef);
+            const allData = allDataSnap.exists() ? allDataSnap.val() : {};
+            if(statusEl) statusEl.textContent = `กำลังประมวลผลไฟล์ Excel...`;
+
+            for (let i = 1; i < data.length; i++) {
+                const row = data[i];
+                if (!row[headerMap.Vin]) continue; 
+
+                const vin = String(row[headerMap.Vin]).trim().toUpperCase();
+                if (!vin) continue;
+
+                const docPath = `${collectionPath}/${vin}`;
+                const existingData = allData[vin];
+
+                // --- [RULE] Skip cars that already have Gate Out ---
+                if (existingData && existingData.GateOutTimeStamp) {
+                    skippedCount++;
+                    continue; // Skip this car
+                }
+                // --- [END RULE] ---
+
+                // New Car
+                if (!existingData) {
+                    const docData = {};
+                    for (const key of ALL_TRACKING_KEYS) {
+                        if (headerMap[key] !== undefined) {
+                            let value = row[headerMap[key]];
+                            value = (value === undefined) ? null : convertExcelDate(value);
+                            
+                            if (key === 'Vin' || key === 'MotorNo') {
+                                value = value ? String(value).trim().toUpperCase() : null;
+                            }
+                            docData[key] = value;
+                        } else {
+                            docData[key] = null; 
+                        }
+                    }
+                    docData.lastUpdated = serverTimestamp();
+                    
+                    updates[docPath] = docData;
+                    processedCount++;
+                } 
+                // Existing Car (Update)
+                else {
+                    let historyLogs = [];
+                    let hasChanges = false;
+
+                    for (const fieldKey of allowedUpdateFields) {
+                        if (headerMap[fieldKey] === undefined) continue;
+
+                        let excelValue = convertExcelDate(row[headerMap[fieldKey]]);
+                        excelValue = (excelValue === undefined) ? null : excelValue;
+                        
+                        let dbValue = existingData[fieldKey];
+                        dbValue = (dbValue === undefined) ? null : dbValue;
+
+                        const normExcel = (excelValue === "") ? null : excelValue;
+                        const normDb = (dbValue === "") ? null : dbValue;
+
+                        if (normExcel !== normDb) {
+                            hasChanges = true;
+                            updates[`${docPath}/${fieldKey}`] = excelValue; 
+                            
+                            historyLogs.push({
+                                field: fieldKey,
+                                from: dbValue,
+                                to: excelValue,
+                                at: serverTimestamp(),
+                                source: 'ExcelUpload'
+                            });
+                        }
+                    }
+
+                    if (hasChanges) {
+                        updates[`${docPath}/lastUpdated`] = serverTimestamp();
+                        
+                        historyLogs.forEach(log => {
+                            const newKey = push(ref(db, `${docPath}/UpdateHistory`)).key;
+                            updates[`${docPath}/UpdateHistory/${newKey}`] = log;
+                        });
+                        processedCount++;
+                    }
+                }
+
+                if (processedCount > 0 && processedCount % CHUNK_SIZE_ROWS === 0) {
+                    try {
+                        if(statusEl) statusEl.textContent = `กำลังอัปโหลดแถวที่ ${i - CHUNK_SIZE_ROWS} ถึง ${i}...`;
+                        await update(ref(db), updates);
+                        updates = {}; 
+                        console.log(`Uploaded chunk at row ${i}`);
+                        await new Promise(r => setTimeout(r, 50)); 
+                    } catch (e) {
+                        console.error("Chunk upload error:", e);
+                        throw new Error(`อัปโหลดล้มเหลวที่แถว ${i}: ${e.message}`);
+                    }
+                }
+            } 
+
+            if (Object.keys(updates).length > 0) {
+                try {
+                    if(statusEl) statusEl.textContent = `กำลังอัปโหลดข้อมูลที่เหลือ...`;
+                    await update(ref(db), updates);
+                    console.log("Uploaded final chunk.");
+                } catch (e) {
+                    console.error("Final chunk upload error:", e);
+                    throw new Error(`อัปโหลด Chunk สุดท้ายล้มเหลว: ${e.message}`);
+                }
+            }
+
+            return { processedCount: processedCount, skippedCount: skippedCount };
+        }
+
+        // --- Data Upload (Defect) ---
+        const DEFECT_HEADERS = {
+            No: ["no", "no."],
+            Vin: ["vin", "vin no", "vin no."],
+            Model: ["model"],
+            StockOfStatus: ["stock of status"],
+            CategoryNG: ["category ng", "category defect"], 
+            CategoryRepair: ["category (repair)"],
+            Incharge: ["incharge"], 
+            Date: ["date"],
+            Position: ["position"],
+            DefectNG: ["(defect/ng)", "defect/ng", "defect ng"],
+            StatusRepair: ["status repair"],
+            RepairDate: ["repair date"]
+        };
+        
+        const ALL_DEFECT_KEYS = Object.keys(DEFECT_HEADERS);
+
+        async function uploadDefectData(allSheetData, statusId) {
+            
+            const collectionPath = `artifacts/${appId}/public/data/2ps_defects`;
+            const trackingPath = `artifacts/${appId}/public/data/2ps_tracking`;
+            const defectsByVin = new Map(); 
+            let totalDefectsProcessed = 0;
+            let skippedCount = 0; 
+            let foundAnyValidSheet = false;
+            const statusEl = document.getElementById(statusId);
+
+            if(statusEl) statusEl.textContent = `กำลังดึงข้อมูลรถเพื่อตรวจสอบสถานะ Gate Out...`;
+            const trackingRef = ref(db, trackingPath);
+            const trackingSnap = await get(trackingRef);
+            const trackingData = trackingSnap.exists() ? trackingSnap.val() : {};
+
+            for (const sheetName in allSheetData) {
+                const data = allSheetData[sheetName];
+                if (!data || data.length < 2) continue;
+
+                const headerRow = data[0];
+                const headerMap = normalizeHeader(headerRow, DEFECT_HEADERS);
+
+                if (headerMap.Vin === undefined) {
+                    continue; 
+                }
+                
+                foundAnyValidSheet = true;
+                if(statusEl) statusEl.textContent = `กำลังประมวลผล Sheet: ${sheetName}...`;
+
+                for (let i = 1; i < data.length; i++) {
+                    const row = data[i];
+                    
+                    const vin = row[headerMap.Vin] ? String(row[headerMap.Vin]).trim().toUpperCase() : null;
+                    if (!vin) continue; 
+
+                    const carInfo = trackingData[vin];
+                    if (carInfo && carInfo.GateOutTimeStamp) {
+                        skippedCount++;
+                        continue; 
+                    }
+
+                    const defectItem = {};
+                    for (const key of ALL_DEFECT_KEYS) {
+                        if (headerMap[key] !== undefined) {
+                            let value = row[headerMap[key]];
+                            if (value === undefined) {
+                                value = null;
+                            }
+                            if (key === 'Vin') {
+                                value = value ? String(value).trim().toUpperCase() : null;
+                            }
+                            defectItem[key] = convertExcelDate(value);
+                        }
+                    }
+                    defectItem.SheetName = sheetName; 
+                    
+                    if (!defectsByVin.has(vin)) {
+                        defectsByVin.set(vin, []);
+                    }
+                    defectsByVin.get(vin).push(defectItem);
+                    totalDefectsProcessed++;
+                }
+            }
+
+            if (!foundAnyValidSheet) {
+                throw new Error("ไม่พบ Sheet ที่มีข้อมูล Defect (ต้องมีคอลัมน์ 'Vin')");
+            }
+
+            let updates = {};
+            const CHUNK_SIZE = 1000; 
+            let chunkCount = 0;
+            let totalVinCount = 0;
+            const totalVins = defectsByVin.size;
+
+            for (const [vin, defects] of defectsByVin.entries()) {
+                const docPath = `${collectionPath}/${vin}`; 
+                const docData = {
+                    vin: vin,
+                    defects: defects, 
+                    lastUpdated: serverTimestamp() 
+                };
+                updates[docPath] = docData; 
+                chunkCount++;
+                totalVinCount++;
+
+                if (chunkCount % CHUNK_SIZE === 0) {
+                     try {
+                        if(statusEl) statusEl.textContent = `กำลังอัปโหลด VIN ${totalVinCount - CHUNK_SIZE} ถึง ${totalVinCount} / ${totalVins}...`;
+                        await update(ref(db), updates);
+                        updates = {}; 
+                        console.log(`Uploaded defect chunk ${totalVinCount / CHUNK_SIZE}`);
+                        await new Promise(r => setTimeout(r, 50)); 
+                    } catch (e) {
+                        console.error("Defect chunk upload error:", e);
+                        throw new Error(`อัปโหลด Defect chunk ล้มเหลว: ${e.message}`);
+                    }
+                }
+            }
+            
+            if (Object.keys(updates).length > 0) {
+                 try {
+                    if(statusEl) statusEl.textContent = `กำลังอัปโหลด VIN ${totalVins - Object.keys(updates).length} ถึง ${totalVins} / ${totalVins}...`;
+                    await update(ref(db), updates);
+                    console.log("Uploaded final defect chunk.");
+                } catch (e) {
+                    console.error("Final defect chunk upload error:", e);
+                    throw new Error(`อัปโหลด Defect chunk สุดท้ายล้มเหลว: ${e.message}`);
+                }
+            }
+
+            return { processedCount: totalDefectsProcessed, skippedCount: skippedCount };
+        }
+
+        function convertExcelDate(excelDate) {
+            if (excelDate === undefined || excelDate === null) {
+                return null;
+            }
+            if (typeof excelDate === 'number' && excelDate > 25569) { 
+                const date = new Date(0);
+                date.setUTCMilliseconds(Math.round((excelDate - 25569) * 86400 * 1000));
+                return date.toISOString(); 
+            }
+            if (excelDate instanceof Date) {
+                return excelDate.toISOString();
+            }
+            return excelDate;
+        }
+
+        // --- Search Tab ---
+        const searchFields = [
+            "Vin", "MotorNo", "DealerCode", "FinalStatus", "LocationYard", "StockOfStatus"
+        ];
+        
+        async function setupSearchTab() {
+            const searchButton = document.getElementById("searchButton");
+            const clearButton = document.getElementById("clearButton");
+            const workQueueFilterButton = document.getElementById("workQueueFilterButton");
+            const exportButton = document.getElementById("exportButton");
+            
+            // --- NEW: Global Quick Search (Sidebar) ---
+            const globalSearchInput = document.getElementById("globalSearchVin");
+            if (globalSearchInput) {
+                globalSearchInput.addEventListener("keypress", async (e) => {
+                    if (e.key === "Enter") {
+                        const searchValue = globalSearchInput.value.trim().toUpperCase();
+                        if (!searchValue) return;
+                        
+                        await performQuickSearch(searchValue);
+                    }
+                });
+            }
+
+            if (searchButton) {
+                searchButton.addEventListener("click", performSearch);
+            }
+            if (clearButton) {
+                clearButton.addEventListener("click", clearSearch);
+            }
+            if(workQueueFilterButton) {
+                workQueueFilterButton.addEventListener("click", performSearch);
+            }
+            if (exportButton) {
+                exportButton.addEventListener("click", exportToExcel);
+            }
+        }
+        
+        // --- NEW: Perform Quick Search Logic ---
+        async function performQuickSearch(searchValue) {
+             if (!db) {
+                showStatusMessage("ฐานข้อมูลยังไม่พร้อมใช้งาน", "error");
+                return;
+            }
+            showStatusMessage("กำลังค้นหา...", "warning");
+            
+            try {
+                // Try direct VIN match first
+                let targetVin = null;
+                const exactRef = ref(db, `artifacts/${appId}/public/data/2ps_tracking/${searchValue}`);
+                const exactSnap = await get(exactRef);
+                
+                if (exactSnap.exists()) {
+                    targetVin = searchValue;
+                } else {
+                    // Try searching by last 5 digits or partial match if needed (requires scan)
+                    if (searchValue.length >= 5) {
+                        const allRef = ref(db, `artifacts/${appId}/public/data/2ps_tracking`);
+                        
+                        const snapshot = await get(allRef);
+                        if (snapshot.exists()) {
+                            const allData = snapshot.val();
+                            const foundKey = Object.keys(allData).find(k => k.endsWith(searchValue) || k.includes(searchValue));
+                            if (foundKey) targetVin = foundKey;
+                        }
+                    }
+                }
+                
+                if (targetVin) {
+                    showStatusMessage(`พบรถ: ${targetVin}`, "success");
+                    window.showVehicleDetail(targetVin);
+                } else {
+                    showStatusMessage(`ไม่พบรถที่มี VIN: ${searchValue}`, "error");
+                }
+                
+            } catch(e) {
+                console.error("Quick search error:", e);
+                showStatusMessage("เกิดข้อผิดพลาดในการค้นหา", "error");
+            }
+        }
+
+        async function exportToExcel() {
+            if (!allTrackingData || allTrackingData.length === 0) {
+                showStatusMessage("ไม่มีข้อมูลให้ Export (กรุณาค้นหาก่อน)", "warning");
+                return;
+            }
+
+            showStatusMessage("กำลังเตรียมไฟล์ Excel (1/3)...", "warning");
+
+            try {
+                const trackingDataToExport = allTrackingData.map(item => {
+                    const newRow = {};
+                    
+                    for (const key of ALL_TRACKING_KEYS) { 
+                        const exportHeader = TRACKING_HEADERS[key][0]; 
+                        let value = item[key];
+                        if (typeof value === 'string' && value.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/)) {
+                            value = new Date(value);
+                        } else if (value === null || value === undefined) {
+                            value = ""; 
+                        }
+                        newRow[exportHeader] = value;
+                    }
+                    return newRow;
+                });
+                const ws_tracking = XLSX.utils.json_to_sheet(trackingDataToExport);
+
+                showStatusMessage("กำลังดึงข้อมูล Defect (2/3)...", "warning");
+            
+                const vinsToFetch = allTrackingData.map(item => item.Vin);
+                let allDefectsList = [];
+                
+                if (db && vinsToFetch.length > 0) {
+                    const defectPromises = vinsToFetch.map(vin => {
+                        const upperVin = String(vin).toUpperCase();
+                        const defectDocRef = ref(db, `artifacts/${appId}/public/data/2ps_defects/${upperVin}`);
+                        return get(defectDocRef);
+                    });
+                    
+                    const defectSnapshots = await Promise.all(defectPromises);
+                    
+                    defectSnapshots.forEach(snap => {
+                        if (snap.exists()) {
+                            const defectData = snap.val();
+                            if (defectData && defectData.defects && Array.isArray(defectData.defects)) {
+                                allDefectsList.push(...defectData.defects); 
+                            }
+                        }
+                    });
+                }
+
+                showStatusMessage("กำลังประมวลผล Defect (3/3)...", "warning");
+
+                const defectYardList = [];
+                const defectFactoryList = [];
+
+                allDefectsList.forEach(defect => {
+                    const sheetName = String(defect.SheetName || "").toLowerCase();
+                    if (sheetName.includes("yard")) {
+                        defectYardList.push(defect);
+                    } else if (sheetName.includes("factory")) {
+                        defectFactoryList.push(defect);
+                    }
+                });
+
+                const defectExportMap = [
+                    { key: 'No', header: 'no.' },
+                    { key: 'Vin', header: 'Vin' },
+                    { key: 'StockOfStatus', header: 'Stock of Status' },
+                    { key: 'CategoryNG', header: 'Category defect' },
+                    { key: 'Incharge', header: 'Incharge' },
+                    { key: 'Date', header: 'Date' },
+                    { key: 'Position', header: 'Position' },
+                    { key: 'DefectNG', header: 'Defect/NG' }, 
+                    { key: 'StatusRepair', header: 'Status Repair' },
+                    { key: 'RepairDate', header: 'Repair Date' }
+                ];
+
+                const mapDefectData = (defectList) => {
+                    return defectList.map(item => {
+                        const newRow = {};
+                        for (const mapping of defectExportMap) {
+                            const exportHeader = mapping.header;
+                            let value = item[mapping.key]; 
+                            
+                            if (typeof value === 'string' && value.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/)) {
+                                value = new Date(value);
+                            } else if (value === null || value === undefined) {
+                                value = "";
+                            }
+                            newRow[exportHeader] = value; 
+                        }
+                        return newRow;
+                    });
+                };
+
+                const yardDataToExport = mapDefectData(defectYardList);
+                const factoryDataToExport = mapDefectData(defectFactoryList);
+
+                const ws_defect_yard = XLSX.utils.json_to_sheet(yardDataToExport);
+                const ws_defect_factory = XLSX.utils.json_to_sheet(factoryDataToExport);
+
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, ws_tracking, "Tracking Status");
+                XLSX.utils.book_append_sheet(wb, ws_defect_yard, "Defect-Yard");
+                XLSX.utils.book_append_sheet(wb, ws_defect_factory, "Defect-Factory");
+                
+                XLSX.writeFile(wb, "2PS_Export.xlsx");
+                
+                showStatusMessage("Export Excel สำเร็จ", "success");
+
+            } catch (error) {
+                console.error("Export Error:", error);
+                showStatusMessage("Export ล้มเหลว: " + error.message, "error");
+            }
+        }
+
+        function extractSearchKeys(text) {
+            if (!text || text.trim() === "") {
+                return [];
+            }
+            const keys = text.split(/[\s,;\n]+/)
+                             .map(key => key.trim().toUpperCase()) 
+                             .filter(key => key.length > 0); 
+            return [...new Set(keys)]; 
+        }
+        
+        async function performSearch() {
+            if (!db) {
+                showStatusMessage("ฐานข้อมูลยังไม่พร้อมใช้งาน", "error");
+                return;
+            }
+            
+            showLoading("search", true);
+            const resultsTable = document.getElementById("resultsTableBody");
+            resultsTable.innerHTML = ""; 
+            allTrackingData = []; 
+            
+            const queueTextArea = document.getElementById("workQueueInput");
+            const queueKeys = extractSearchKeys(queueTextArea.value); 
+
+            const searchInputs = {};
+            let hasAdvSearch = false;
+            
+            searchFields.forEach(field => {
+                const input = document.getElementById(`search${field}`);
+                if (input && input.value.trim() !== "") {
+                    const searchValue = input.value.trim().toUpperCase(); 
+                    searchInputs[field] = searchValue;
+                    hasAdvSearch = true;
+                }
+            });
+
+            const collectionPath = `artifacts/${appId}/public/data/2ps_tracking`;
+            const dataRef = ref(db, collectionPath);
+            let results = [];
+
+            try {
+                const snapshot = await get(dataRef);
+                
+                let allData = [];
+                if (snapshot.exists()) {
+                    allData = Object.values(snapshot.val());
+                }
+
+                results = allData;
+                
+                if (queueKeys.length === 0 && !hasAdvSearch) {
+                     showStatusMessage("ไม่ได้ระบุเงื่อนไข... กำลังโหลด 1000 รายการล่าสุด (Client-side)", "warning");
+                     try {
+                         results.sort((a, b) => {
+                            const dateA = a.lastUpdated ? new Date(a.lastUpdated).getTime() : 0;
+                            const dateB = b.lastUpdated ? new Date(b.lastUpdated).getTime() : 0;
+                            return dateB - dateA; 
+                         });
+                     } catch(e) {
+                         console.warn("Could not sort by lastUpdated", e.message);
+                     }
+                     results = results.slice(0, 1000);
+                }
+                else {
+                    if (hasAdvSearch) {
+                        results = results.filter(item => {
+                            return Object.entries(searchInputs).every(([field, value]) => {
+                                const itemValue = (item[field] ? String(item[field]) : "").toUpperCase();
+                                
+                                if (field === 'Vin') {
+                                    if (value.length >= 5 && value.length < 17) { 
+                                        return itemValue.startsWith(value) || itemValue.endsWith(value);
+                                    }
+                                    return itemValue.startsWith(value);
+                                }
+
+                                return itemValue.startsWith(value);
+                            });
+                        });
+                    }
+                    
+                    if (queueKeys.length > 0) {
+                         results = results.filter(item => {
+                            const itemVin = (item.Vin ? String(item.Vin) : "").toUpperCase();
+                            const itemMotorNo = (item.MotorNo ? String(item.MotorNo) : "").toUpperCase();
+                            return queueKeys.includes(itemVin) || queueKeys.includes(itemMotorNo);
+                        });
+                    }
+                }
+
+                if (queueKeys.length > 0) {
+                    results.sort((a, b) => {
+                        const upperAVin = (a.Vin ? String(a.Vin) : "").toUpperCase();
+                        const upperAMotor = (a.MotorNo ? String(a.MotorNo) : "").toUpperCase();
+                        const upperBVin = (b.Vin ? String(b.Vin) : "").toUpperCase();
+                        const upperBMotor = (b.MotorNo ? String(b.MotorNo) : "").toUpperCase();
+
+                        const indexAVin = queueKeys.indexOf(upperAVin);
+                        const indexAMotor = queueKeys.indexOf(upperAMotor);
+                        
+                        let indexA = (indexAVin !== -1) ? indexAVin : Infinity;
+                        if (indexAMotor !== -1 && indexAMotor < indexA) {
+                            indexA = indexAMotor;
+                        }
+
+                        const indexBVin = queueKeys.indexOf(upperBVin);
+                        const indexBMotor = queueKeys.indexOf(upperBMotor);
+
+                        let indexB = (indexBVin !== -1) ? indexBVin : Infinity;
+                        if (indexBMotor !== -1 && indexBMotor < indexB) {
+                            indexB = indexBMotor;
+                        }
+
+                        if (indexA === Infinity && indexB === Infinity) return 0;
+                        if (indexA === Infinity) return 1;
+                        if (indexB === Infinity) return -1;
+                        
+                        return indexA - indexB;
+                    });
+                }
+
+                allTrackingData = results; 
+                displayResults(results);
+
+            } catch (error) {
+                console.error("Search Error:", error);
+                showStatusMessage("เกิดข้อผิดพลาดในการค้นหา: " + error.message, "error");
+            } finally {
+                showLoading("search", false);
+            }
+        }
+
+        function displayResults(data) {
+            const resultsTable = document.getElementById("resultsTableBody");
+            const resultsCount = document.getElementById("resultsCount");
+            resultsTable.innerHTML = "";
+
+            if (!data || data.length === 0) {
+                resultsCount.textContent = "ไม่พบข้อมูล";
+                return;
+            }
+
+            resultsCount.textContent = `พบ ${data.length} รายการ`;
+
+            data.forEach(item => {
+                const tr = document.createElement("tr");
+                tr.className = "border-b hover:bg-gray-100";
+                
+                let rowHtml = "";
+                ALL_TRACKING_KEYS.forEach(key => {
+                    let value = item[key];
+                    
+                    if (typeof value === 'string' && value.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/)) {
+                        value = formatDate(new Date(value));
+                    } else if (value === null || value === undefined) {
+                        value = "-";
+                    }
+                    
+                    if (key === "Vin" || key === "MotorNo") {
+                        rowHtml += `<td class="px-2 py-2 whitespace-nowrap text-sm text-blue-600 underline cursor-pointer" onclick="window.showVehicleDetail('${item.Vin}')">${value}</td>`;
+                    } else {
+                        rowHtml += `<td class="px-2 py-2 whitespace-nowrap text-sm text-gray-700">${value}</td>`;
+                    }
+                });
+                
+                tr.innerHTML = rowHtml;
+                resultsTable.appendChild(tr);
+            });
+        }
+
+        function clearSearch() {
+            searchFields.forEach(field => {
+                const input = document.getElementById(`search${field}`);
+                if (input) input.value = "";
+            });
+            document.getElementById("workQueueInput").value = "";
+            
+            const resultsTable = document.getElementById("resultsTableBody");
+            const resultsCount = document.getElementById("resultsCount");
+            resultsTable.innerHTML = "";
+            resultsCount.textContent = "-";
+            allTrackingData = [];
+        }
+
+        window.showVehicleDetail = async function(vin) {
+            if (!vin) return;
+            
+            const upperVin = vin.toUpperCase();
+            currentViewingVin = upperVin; // Set current viewing VIN
+            
+            const modal = document.getElementById("detailModal");
+            const modalContent = document.getElementById("detailModalContent");
+            const modalLoader = document.getElementById("modalLoader");
+            
+            modal.classList.remove("hidden");
+            modalLoader.classList.remove("hidden");
+            modalContent.classList.add("hidden");
+
+            let vehicleData = null;
+             if (db) {
+                try {
+                    const vehicleDocRef = ref(db, `artifacts/${appId}/public/data/2ps_tracking/${upperVin}`);
+                    const vehicleSnap = await get(vehicleDocRef);
+                    if (vehicleSnap.exists()) {
+                        vehicleData = vehicleSnap.val();
+                    }
+                } catch (e) {
+                    console.error("Error fetching vehicle data for modal:", e);
+                }
+            }
+            
+            let defectData = null;
+            if (db) {
+                try {
+                    const defectDocRef = ref(db, `artifacts/${appId}/public/data/2ps_defects/${upperVin}`);
+                    const defectSnap = await get(defectDocRef);
+                    if (defectSnap.exists()) {
+                        defectData = defectSnap.val(); 
+                    }
+                } catch (e) {
+                    console.error("Error fetching defect data:", e);
+                }
+            }
+
+            if (!vehicleData) {
+                closeModal();
+                showStatusMessage("ไม่พบข้อมูลรถ (โปรดค้นหาใหม่)", "error");
+                return;
+            }
+
+            renderModalData(vehicleData, defectData);
+            
+            // --- Load Images ---
+            await loadVehicleImages(upperVin);
+            
+            modalLoader.classList.add("hidden");
+            modalContent.classList.remove("hidden");
+        }
+
+        // --- NEW: Image Handling Functions using Firebase Storage ---
+        
+        async function loadVehicleImages(vin) {
+            const imageListEl = document.getElementById("modalImageList");
+            const statusEl = document.getElementById("modalImageStatus");
+            if(!imageListEl) return;
+            
+            imageListEl.innerHTML = '<p class="text-xs text-gray-400 col-span-2">กำลังโหลดรูปภาพ...</p>';
+            statusEl.textContent = "";
+
+            if (!db) return;
+            
+            try {
+                // Metadata is still stored in RTDB
+                const imagesRef = ref(db, `artifacts/${appId}/public/data/2ps_images/${vin}`);
+                const snapshot = await get(imagesRef);
+                
+                imageListEl.innerHTML = ""; 
+                
+                if (snapshot.exists()) {
+                    snapshot.forEach(childSnap => {
+                        const imgData = childSnap.val();
+                        const imgKey = childSnap.key;
+                        
+                        // Use url instead of base64
+                        const imageUrl = imgData.url || imgData.base64; // Fallback for old images if any
+                        
+                        if (imageUrl) {
+                            const div = document.createElement("div");
+                            div.className = "relative group border rounded-md overflow-hidden aspect-square";
+                            div.innerHTML = `
+                                <img src="${imageUrl}" class="object-cover w-full h-full cursor-pointer" onclick="window.open('${imageUrl}', '_blank')">
+                                <div class="absolute bottom-0 left-0 right-0 bg-black/60 text-white text-[10px] p-1 truncate">
+                                    ${new Date(imgData.timestamp).toLocaleDateString()}
+                                </div>
+                                <button onclick="deleteImage('${vin}', '${imgKey}')" class="absolute top-1 right-1 bg-red-500 text-white rounded-full p-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z" clip-rule="evenodd" />
+                                    </svg>
+                                </button>
+                            `;
+                            imageListEl.appendChild(div);
+                        }
+                    });
+                } else {
+                    imageListEl.innerHTML = `<p class="text-xs text-gray-400 col-span-full">ยังไม่มีรูปภาพ</p>`;
+                }
+                
+            } catch(e) {
+                console.error("Error loading images:", e);
+                imageListEl.innerHTML = `<p class="text-xs text-red-400 col-span-full">โหลดรูปภาพล้มเหลว</p>`;
+            }
+        }
+
+        window.deleteImage = async function(vin, imgKey) {
+            if (!confirm("ต้องการลบรูปภาพนี้ใช่หรือไม่?")) return;
+            try {
+                // 1. Get metadata to find Storage path
+                const metaRef = ref(db, `artifacts/${appId}/public/data/2ps_images/${vin}/${imgKey}`);
+                const snap = await get(metaRef);
+                
+                if (snap.exists()) {
+                    const data = snap.val();
+                    
+                    // 2. Delete from Storage (if storagePath exists)
+                    if (data.storagePath) {
+                        try {
+                            const fileRef = storageRef(storage, data.storagePath);
+                            await deleteObject(fileRef);
+                        } catch(storageErr) {
+                            console.warn("Storage file might already be gone:", storageErr);
+                        }
+                    }
+                    
+                    // 3. Delete from RTDB
+                    await remove(metaRef);
+                    loadVehicleImages(vin); // Reload
+                    showStatusMessage("ลบรูปภาพสำเร็จ", "success");
+                }
+            } catch(e) {
+                console.error("Delete image error:", e);
+                alert("ลบรูปภาพไม่สำเร็จ: " + e.message);
+            }
+        }
+        
+        async function setupImageUpload() {
+            const uploadBtn = document.getElementById("modalUploadBtn");
+            const fileInput = document.getElementById("modalImageInput");
+            const statusEl = document.getElementById("modalImageStatus");
+            
+            if(!uploadBtn || !fileInput) return;
+            
+            uploadBtn.addEventListener("click", async () => {
+                if (!currentViewingVin) return;
+                
+                // --- Updated for Multiple Files ---
+                const files = fileInput.files;
+                if (!files || files.length === 0) {
+                    statusEl.textContent = "กรุณาเลือกไฟล์รูปภาพ";
+                    statusEl.className = "text-xs text-red-500 mt-1";
+                    return;
+                }
+                
+                uploadBtn.disabled = true;
+                let successCount = 0;
+                let failCount = 0;
+                
+                for (let i = 0; i < files.length; i++) {
+                    const file = files[i];
+                    statusEl.textContent = `กำลังอัปโหลดรูปที่ ${i + 1}/${files.length}...`;
+                    statusEl.className = "text-xs text-blue-500 mt-1";
+                    
+                    try {
+                        // 1. Compress Image
+                        const base64 = await compressImage(file);
+                        const blob = dataURLtoBlob(base64); // Convert back to blob for storage
+                        
+                        // 2. Prepare Storage Path
+                        const timestamp = Date.now();
+                        const randomSuffix = Math.random().toString(36).substring(2, 8);
+                        const fileName = `${timestamp}_${randomSuffix}_${i}.jpg`;
+                        const fullStoragePath = `MASTER/${currentViewingVin}/${fileName}`;
+                        
+                        // 3. Upload to Firebase Storage
+                        const fileRef = storageRef(storage, fullStoragePath);
+                        const snapshot = await uploadBytes(fileRef, blob);
+                        const downloadURL = await getDownloadURL(snapshot.ref);
+                        
+                        // 4. Save Metadata to RTDB
+                        const newImgRef = push(ref(db, `artifacts/${appId}/public/data/2ps_images/${currentViewingVin}`));
+                        await set(newImgRef, {
+                            url: downloadURL,
+                            storagePath: fullStoragePath, // Save path for deletion
+                            timestamp: serverTimestamp(),
+                            userId: currentUserId || 'anon'
+                        });
+                        
+                        successCount++;
+                    } catch(e) {
+                        console.error("Upload image error:", e);
+                        failCount++;
+                    }
+                }
+
+                statusEl.textContent = `เสร็จสิ้น: สำเร็จ ${successCount}, ล้มเหลว ${failCount}`;
+                if (failCount > 0) {
+                    statusEl.className = "text-xs text-orange-500 mt-1";
+                } else {
+                    statusEl.className = "text-xs text-green-500 mt-1";
+                }
+                
+                fileInput.value = ""; // Clear
+                uploadBtn.disabled = false;
+                
+                loadVehicleImages(currentViewingVin); // Reload gallery
+                
+                setTimeout(() => {
+                     if (statusEl.textContent.includes("เสร็จสิ้น")) {
+                        statusEl.textContent = "";
+                     }
+                }, 5000);
+            });
+        }
+        
+        function compressImage(file) {
+            return new Promise((resolve, reject) => {
+                const maxWidth = 800; // Limit width
+                const reader = new FileReader();
+                reader.readAsDataURL(file);
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.src = event.target.result;
+                    img.onload = () => {
+                        const elem = document.createElement('canvas');
+                        let width = img.width;
+                        let height = img.height;
+
+                        if (width > maxWidth) {
+                            height = height * (maxWidth / width);
+                            width = maxWidth;
+                        }
+                        
+                        elem.width = width;
+                        elem.height = height;
+                        const ctx = elem.getContext('2d');
+                        ctx.drawImage(img, 0, 0, width, height);
+                        
+                        // Output as JPEG with 0.7 quality
+                        const data = elem.toDataURL('image/jpeg', 0.7);
+                        resolve(data);
+                    };
+                    img.onerror = (error) => reject(error);
+                };
+                reader.onerror = (error) => reject(error);
+            });
+        }
+        
+        // Helper to convert Base64 to Blob for Storage upload
+        function dataURLtoBlob(dataurl) {
+            var arr = dataurl.split(','), mime = arr[0].match(/:(.*?);/)[1],
+                bstr = atob(arr[1]), n = bstr.length, u8arr = new Uint8Array(n);
+            while(n--){
+                u8arr[n] = bstr.charCodeAt(n);
+            }
+            return new Blob([u8arr], {type:mime});
+        }
+
+        // --- End Image Handling ---
+
+        function renderModalData(data, defectData) {
+            
+            const isSold = !!data.GateOutTimeStamp;
+
+            const cardsToGray = [
+                document.getElementById("modalCardMainInfo"),
+                document.getElementById("modalCardStatus"),
+                document.getElementById("modalCardDates"),
+                document.getElementById("modalCardPDI"),
+                document.getElementById("modalCardDealer"),
+                document.getElementById("modalCardMisc")
+            ];
+            
+            const defectCard = document.getElementById("modalCardDefectList");
+            const operationHistoryCard = document.getElementById("modalCardOperationHistory");
+            const updateHistoryCard = document.getElementById("modalCardUpdateHistory");
+            // New Image Card
+            const imageCard = document.getElementById("modalCardImages");
+
+
+            if (isSold) {
+                cardsToGray.forEach(card => {
+                    if (card) {
+                        card.classList.add("opacity-60", "grayscale");
+                        card.classList.remove("opacity-100", "grayscale-0");
+                    }
+                });
+                if (defectCard) {
+                    defectCard.classList.add("opacity-100", "grayscale-0");
+                    defectCard.classList.remove("opacity-60", "grayscale");
+                }
+                 if (operationHistoryCard) {
+                    operationHistoryCard.classList.add("opacity-100", "grayscale-0");
+                    operationHistoryCard.classList.remove("opacity-60", "grayscale");
+                }
+                 if (updateHistoryCard) {
+                    updateHistoryCard.classList.add("opacity-100", "grayscale-0");
+                    updateHistoryCard.classList.remove("opacity-60", "grayscale");
+                }
+                if (imageCard) {
+                    imageCard.classList.add("opacity-100", "grayscale-0");
+                    imageCard.classList.remove("opacity-60", "grayscale");
+                }
+            } else {
+                [...cardsToGray, defectCard, operationHistoryCard, updateHistoryCard, imageCard].forEach(card => { 
+                    if (card) {
+                        card.classList.add("opacity-100", "grayscale-0");
+                        card.classList.remove("opacity-60", "grayscale");
+                    }
+                });
+            }
+
+            document.getElementById("modalVin").textContent = data.Vin || "-";
+            document.getElementById("modalModelName").textContent = data.ModelName || "-";
+            document.getElementById("modalMotorNo").textContent = data.MotorNo || "-";
+            document.getElementById("modalEngineNo").textContent = data.EngineNo || "-";
+            document.getElementById("modalColor").textContent = data.Color || "-";
+            document.getElementById("modalModelCode").textContent = data.ModelCode || "-";
+            
+            const defectListEl = document.getElementById("modalDefectList");
+            defectListEl.innerHTML = ""; 
+            
+            if (defectData && defectData.defects && defectData.defects.length > 0) {
+                
+                defectData.defects.forEach(defect => {
+                    let statusColorClass = "border-gray-200"; 
+                    let textColorClass = "text-gray-600";
+                    let headerColorClass = "text-red-600"; 
+                    
+                    const status = (defect.StatusRepair || "").toLowerCase().trim();
+
+                    if (status.includes("accept") || status.includes("repaired")) { 
+                        statusColorClass = "bg-green-100 border-green-300";
+                        textColorClass = "text-green-800";
+                        headerColorClass = "text-green-900";
+                    } else if (status.includes("waiting")) { 
+                        statusColorClass = "bg-red-100 border-red-300";
+                        textColorClass = "text-red-800";
+                        headerColorClass = "text-red-900";
+                    } else if (status) { 
+                        statusColorClass = "bg-gray-100 border-gray-300"; 
+                        textColorClass = "text-gray-700";
+                        headerColorClass = "text-gray-800";
+                    }
+                    
+                    const defectHtml = `
+                        <div class="border ${statusColorClass} p-3 rounded-md mb-2">
+                            <p class="text-sm font-semibold ${headerColorClass}">${defect.DefectNG || 'N/A'}</p>
+                            <div class="grid grid-cols-2 md:grid-cols-3 gap-1 text-xs ${textColorClass}">
+                                <span><span class="font-medium">วันที่พบ:</span> ${formatModalDate(defect.Date) || '-'}</span>
+                                <span><span class="font-medium">สถานะ:</span> ${defect.StatusRepair || '-'}</span>
+                                <span><span class="font-medium">วันที่ซ่อม:</span> ${formatModalDate(defect.RepairDate) || '-'}</span>
+                                <span><span class="font-medium">หมวดหมู่:</span> ${defect.CategoryNG || '-'}</span>
+                                <span><span class="font-medium">ตำแหน่ง:</span> ${defect.Position || '-'}</span>
+                                <span><span class="font-medium">ที่มา:</span> ${defect.SheetName || '-'}</span>
+                            </div>
+                        </div>
+                    `;
+                    defectListEl.innerHTML += defectHtml;
+                });
+                
+            } else {
+                defectListEl.innerHTML = `<p class="text-sm text-gray-500">ไม่พบข้อมูล Defect</p>`;
+            }
+
+            const operationListEl = document.getElementById("modalOperationHistoryList");
+            operationListEl.innerHTML = "";
+            if (data.OperationHistory) {
+                const historyLogs = Object.values(data.OperationHistory);
+                
+                historyLogs.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+                historyLogs.forEach(log => {
+                    const logHtml = `
+                        <div class="border bg-blue-50 border-blue-200 p-2 rounded-md mb-2">
+                            <p class="text-sm font-medium text-blue-800">เพิ่มเข้าคิว: ${log.queueName || 'N/A'}</p>
+                            <span class="text-xs text-blue-700">
+                                วันที่: ${formatModalDate(log.timestamp) || '-'} 
+                                (โดย: ${log.userId ? log.userId.substring(0, 8) : '...'})
+                            </span>
+                        </div>
+                    `;
+                    operationListEl.innerHTML += logHtml;
+                });
+            } else {
+                operationListEl.innerHTML = `<p class="text-sm text-gray-500">ไม่พบประวัติ Operation</p>`;
+            }
+
+            const updateListEl = document.getElementById("modalUpdateHistoryList");
+            updateListEl.innerHTML = "";
+            if (data.UpdateHistory) {
+                const historyLogs = Object.values(data.UpdateHistory);
+                
+                historyLogs.sort((a, b) => (b.at || 0) - (a.at || 0));
+
+                historyLogs.forEach(log => {
+                    const fromVal = (log.from === null || log.from === undefined || log.from === "") ? 'ว่าง' : `'${log.from}'`;
+                    const toVal = (log.to === null || log.to === undefined || log.to === "") ? 'ว่าง' : `'${log.to}'`;
+
+                    const logHtml = `
+                        <div class="border bg-gray-50 border-gray-200 p-2 rounded-md mb-2 text-xs">
+                            <p class="font-medium text-gray-800">
+                                <span class="font-semibold text-purple-700">${log.field || 'N/A'}</span> 
+                                เปลี่ยนจาก ${fromVal} เป็น ${toVal}
+                            </p>
+                            <span class="text-gray-600">
+                                วันที่: ${formatModalDate(log.at) || '-'} 
+                                (Source: ${log.source || 'N/A'})
+                            </span>
+                        </div>
+                    `;
+                    updateListEl.innerHTML += logHtml;
+                });
+            } else {
+                updateListEl.innerHTML = `<p class="text-sm text-gray-500">ไม่พบประวัติการอัปเดต</p>`;
+            }
+
+            document.getElementById("modalFinalStatus").textContent = data.FinalStatus || "-";
+            document.getElementById("modalStockOfStatus").textContent = data.StockOfStatus || "-";
+            document.getElementById("modalLocationYard").textContent = data.LocationYard || "-";
+            document.getElementById("modalStorageYard").textContent = data.StorageYard || "-";
+
+            document.getElementById("modalGateIn").textContent = formatModalDate(data.GateInRayong);
+            document.getElementById("modalGateOut").textContent = formatModalDate(data.GateOutTimeStamp);
+            document.getElementById("modalFinalCheck").textContent = formatModalDate(data.FinalCheckDate);
+            document.getElementById("modalAllocationDate").textContent = formatModalDate(data.AllocationDate);
+            
+            document.getElementById("modalPDIDate").textContent = formatModalDate(data.PDIDateStamp);
+            document.getElementById("modalOKDate").textContent = formatModalDate(data.OKDate);
+            document.getElementById("modalRePDI1").textContent = formatModalDate(data.REPDIDate1);
+            
+            document.getElementById("modalDealerCode").textContent = data.DealerCode || "-";
+            document.getElementById("modalDealerLocation").textContent = data.DealerLocation || "-";
+            document.getElementById("modalTrailerLicense").textContent = data.TrailerLicense || "-";
+            document.getElementById("modalTrailerCompany").textContent = data.TrailerCompany || "-";
+
+            document.getElementById("modalMatchTax").textContent = formatModalDate(data.MatchTaxShuttle); 
+            document.getElementById("modalGrouping").textContent = data.GroupingNumber || "-";
+            document.getElementById("modalRemark").textContent = data.Remark || "-";
+        }
+
+
+        function closeModal() {
+            document.getElementById("detailModal").classList.add("hidden");
+            currentViewingVin = null; 
+        }
+        window.closeModal = closeModal;
+
+        function formatDate(date) {
+            if (!date || !(date instanceof Date)) return "-";
+            let d = date.getDate().toString().padStart(2, '0');
+            let m = (date.getMonth() + 1).toString().padStart(2, '0');
+            let y = date.getFullYear();
+            return `${d}/${m}/${y}`;
+        }
+        
+        function formatModalDate(dateValue) {
+            if (!dateValue) return "-";
+            let date;
+            
+            if (typeof dateValue === 'number') {
+                date = new Date(dateValue);
+            } else if (typeof dateValue === 'string' && dateValue.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/)) {
+                date = new Date(dateValue);
+            } else if (dateValue instanceof Date) {
+                date = dateValue;
+            } else {
+                const parsedDate = new Date(dateValue);
+                if (!isNaN(parsedDate) && parsedDate.getFullYear() > 2000) {
+                    date = parsedDate;
+                } else {
+                    return dateValue; 
+                }
+            }
+            
+            const options = { day: '2-digit', month: 'short', year: '2-digit' };
+            return date.toLocaleDateString('en-GB', options).replace(/ /g, '-');
+        }
+        
+        const queuesCollectionPath = () => `artifacts/${appId}/users/${currentUserId}/work_queues`;
+        
+        function setupWorkingSequenceTab() {
+            const createQueueBtn = document.getElementById("createQueueBtn");
+            const newQueueModal = document.getElementById("newQueueModal");
+            const saveQueueBtn = document.getElementById("saveQueueBtn");
+            const cancelQueueBtn = document.getElementById("cancelQueueBtn");
+            const newQueueNameInput = document.getElementById("newQueueName");
+            
+            const editQueueModal = document.getElementById("editQueueModal");
+            const editQueueNameEl = document.getElementById("editQueueName");
+            const editQueueVinsInput = document.getElementById("editQueueVins");
+            const saveEditQueueBtn = document.getElementById("saveEditQueueBtn");
+            const cancelEditQueueBtn = document.getElementById("cancelEditQueueBtn");
+
+            if (createQueueBtn) {
+                createQueueBtn.addEventListener("click", () => {
+                    newQueueModal.classList.remove("hidden");
+                    newQueueNameInput.value = "";
+                    newQueueNameInput.focus();
+                });
+            }
+            
+            if (cancelQueueBtn) {
+                cancelQueueBtn.addEventListener("click", () => {
+                    newQueueModal.classList.add("hidden");
+                });
+            }
+            
+            if (saveQueueBtn) {
+                saveQueueBtn.addEventListener("click", async () => {
+                    const queueName = newQueueNameInput.value.trim();
+                    if (!queueName) {
+                        showStatusMessage("กรุณาตั้งชื่อคิวงาน", "error");
+                        return;
+                    }
+                    
+                    if (!db || !currentUserId) {
+                        showStatusMessage("ยังไม่พร้อมบันทึก (Auth)", "error");
+                        return;
+                    }
+                    
+                    try {
+                        const queuesRef = ref(db, queuesCollectionPath());
+                        await push(queuesRef, {
+                            name: queueName,
+                            createdAt: serverTimestamp(), 
+                            vins: [] 
+                        });
+                        
+                        showStatusMessage("สร้างคิวงานสำเร็จ", "success");
+                        newQueueModal.classList.add("hidden");
+                    } catch (e) {
+                        console.error("Error creating queue:", e);
+                        showStatusMessage("เกิดข้อผิดพลาดในการสร้างคิวงาน", "error");
+                    }
+                });
+            }
+            
+            if (cancelEditQueueBtn) {
+                cancelEditQueueBtn.addEventListener("click", () => {
+                    editQueueModal.classList.add("hidden");
+                    editingQueueId = null;
+                });
+            }
+
+            if (saveEditQueueBtn) {
+                saveEditQueueBtn.addEventListener("click", async () => {
+                    if (!editingQueueId || !db || !currentUserId) {
+                        showStatusMessage("ข้อมูลไม่พร้อมบันทึก", "error");
+                        return;
+                    }
+                    
+                    const vinKeys = extractSearchKeys(editQueueVinsInput.value); 
+
+                    try {
+                        const queueRef = ref(db, `${queuesCollectionPath()}/${editingQueueId}/vins`);
+                        await set(queueRef, vinKeys); 
+
+                        showStatusMessage("บันทึกคิวงานสำเร็จ", "success");
+                        editQueueModal.classList.add("hidden");
+                        editingQueueId = null;
+
+                    } catch (e) {
+                        console.error("Error updating queue:", e);
+                        showStatusMessage("เกิดข้อผิดพลาดในการบันทึก", "error");
+                    }
+                });
+            }
+        }
+        
+        function loadWorkQueues() {
+            if (!db || !currentUserId) return;
+            
+            const queuesRef = ref(db, queuesCollectionPath());
+            
+            onValue(queuesRef, (snapshot) => {
+                const queueListEl = document.getElementById("workQueueList");
+                
+                renderSidebarQueues(snapshot);
+                
+                if (!queueListEl) return;
+                
+                queueListEl.innerHTML = ""; 
+                
+                if (!snapshot.exists()) {
+                    queueListEl.innerHTML = `<li class="text-gray-500">ไม่พบคิวงาน</li>`;
+                    return;
+                }
+                
+                snapshot.forEach(childSnapshot => {
+                    const queue = childSnapshot.val(); 
+                    const queueId = childSnapshot.key; 
+                    const vinCount = queue.vins ? queue.vins.length : 0;
+                    
+                    const li = document.createElement("li");
+                    li.className = "flex justify-between items-center p-3 bg-white border rounded-lg shadow-sm";
+                    
+                    li.innerHTML = `
+                        <div>
+                            <span onclick="window.editWorkQueue('${queueId}')" class="font-medium text-blue-600 hover:underline cursor-pointer">${queue.name}</span>
+                            <span class="text-sm text-gray-500 ml-2">(${vinCount} items)</span>
+                        </div>
+                        <button onclick="window.deleteWorkQueue('${queueId}')" class="text-red-500 hover:text-red-700">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                                <path fill-rule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 6h6v10H7V6z" clip-rule="evenodd" />
+                            </svg>
+                        </button>
+                    `;
+                    
+                    queueListEl.appendChild(li);
+                });
+                
+            }, (error) => {
+                console.error("Error loading work queues:", error);
+                showStatusMessage("ไม่สามารถโหลดคิวงานได้", "error");
+            });
+        }
+        
+        function renderSidebarQueues(snapshot) {
+            const sidebarListEl = document.getElementById("sidebarQueueList");
+            if (!sidebarListEl) return;
+            
+            sidebarListEl.innerHTML = ""; 
+
+            if (!snapshot.exists()) {
+                sidebarListEl.innerHTML = `<li class="px-3 py-2 text-xs text-gray-500">ไม่พบคิวงาน</li>`;
+                return;
+            }
+
+            snapshot.forEach(childSnapshot => {
+                const queue = childSnapshot.val();
+                const queueId = childSnapshot.key;
+                
+                const li = document.createElement("li");
+                li.innerHTML = `
+                    <a href="#" 
+                       onclick="event.preventDefault(); window.selectQueueFromSidebar('${queueId}', '${queue.name}')" 
+                       class="sidebar-queue-link flex items-center px-4 py-2 text-sm font-medium text-gray-600 rounded-md hover:bg-gray-100 group">
+                        <svg class="mr-3 h-5 w-5 text-gray-400 group-hover:text-gray-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                          <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 12h16.5m-16.5 3.75h16.5M3.75 19.5h16.5M5.625 4.5h12.75a1.875 1.875 0 0 1 0 3.75H5.625a1.875 1.875 0 0 1 0-3.75Z" />
+                        </svg>
+                        <span class="truncate">${queue.name}</span>
+                    </a>
+                `;
+                sidebarListEl.appendChild(li);
+            });
+        }
+        
+        window.editWorkQueue = async function(queueId) {
+            if (!queueId || !db || !currentUserId) return;
+
+            const editQueueModal = document.getElementById("editQueueModal");
+            const editQueueNameEl = document.getElementById("editQueueName");
+            const editQueueVinsInput = document.getElementById("editQueueVins");
+
+            try {
+                const queueRef = ref(db, `${queuesCollectionPath()}/${queueId}`);
+                const snapshot = await get(queueRef);
+
+                if (!snapshot.exists()) {
+                    showStatusMessage("ไม่พบคิวงานนี้", "error");
+                    return;
+                }
+
+                const queue = snapshot.val();
+                editingQueueId = queueId; 
+
+                editQueueNameEl.textContent = queue.name || "Edit Queue";
+                const vins = queue.vins || [];
+                editQueueVinsInput.value = vins.join('\n'); 
+
+                editQueueModal.classList.remove("hidden");
+                editQueueVinsInput.focus();
+
+            } catch (e) {
+                console.error("Error loading queue for edit:", e);
+                showStatusMessage("เกิดข้อผิดพลาดในการโหลดคิว", "error");
+            }
+        }
+        
+        window.deleteWorkQueue = async function(queueId) {
+            if (!db || !currentUserId) return;
+            
+            try {
+                const queueRef = ref(db, `${queuesCollectionPath()}/${queueId}`);
+                await remove(queueRef);
+                showStatusMessage("ลบคิวงานสำเร็จ", "success");
+            } catch (e) {
+                console.error("Error deleting queue:", e);
+                showStatusMessage("เกิดข้อผิดพลาดในการลบคิวงาน", "error");
+            }
+        }
+        
+        function setupOperationTab() {
+            const queueSelect = document.getElementById("operationQueueSelect");
+            const searchVinInput = document.getElementById("operationSearchVin");
+            const searchVinButton = document.getElementById("operationSearchButton");
+            const saveToQueueButton = document.getElementById("operationSaveButton");
+            
+            let selectedQueueId = null;
+
+            queueSelect.addEventListener("change", (e) => {
+                selectedQueueId = e.target.value;
+                const searchArea = document.getElementById("operationSearchArea");
+                if (selectedQueueId) {
+                    searchArea.classList.remove("hidden");
+                } else {
+                    searchArea.classList.add("hidden");
+                }
+                clearOperationSearch();
+            });
+
+            searchVinButton.addEventListener("click", async () => {
+                const searchKey = searchVinInput.value.trim().toUpperCase();
+
+                if (searchKey.length < 5 && searchKey.length !== 17) {
+                    showStatusMessage("กรุณาป้อน VIN (อย่างน้อย 5 ตัว, หรือ 17 ตัวเต็ม)", "warning");
+                    return;
+                }
+                
+                showLoading("operation", true);
+                document.getElementById("operationResult").classList.add("hidden");
+                saveToQueueButton.classList.add("hidden");
+                foundVehicle = null;
+                
+                try {
+                    const collectionPath = `artifacts/${appId}/public/data/2ps_tracking`;
+                    let foundDoc = null;
+
+                    const vinRef = ref(db, `${collectionPath}/${searchKey}`);
+                    let snapshot = await get(vinRef);
+                    
+                    if (snapshot.exists()) {
+                        foundDoc = snapshot.val();
+                    } else {
+                        if (searchKey.length < 17) {
+                            console.log("Operation search: Reverting to full data download...");
+                            const allDataRef = ref(db, collectionPath);
+                            const allDataSnap = await get(allDataRef);
+                            
+                            if (allDataSnap.exists()) {
+                                const allData = allDataSnap.val();
+                                for (const vin in allData) {
+                                    const item = allData[vin];
+                                    const itemVin = (item.Vin ? String(item.Vin) : "").toUpperCase();
+                                    const itemMotorNo = (item.MotorNo ? String(item.MotorNo) : "").toUpperCase();
+                                    if (itemVin.startsWith(searchKey) || itemMotorNo.startsWith(searchKey)) {
+                                        foundDoc = item;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!foundDoc && searchKey.length >= 5 && searchKey.length < 17) {
+                         console.log("Operation search: Reverting to 'endsWith' search...");
+                         const allDataRef = ref(db, collectionPath);
+                         const allDataSnap = await get(allDataRef);
+                         if (allDataSnap.exists()) {
+                            const allData = allDataSnap.val();
+                            for (const vin in allData) {
+                                const item = allData[vin];
+                                const itemVin = (item.Vin ? String(item.Vin) : "").toUpperCase();
+                                if (itemVin.endsWith(searchKey)) {
+                                    foundDoc = item;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    
+                    if (!foundDoc) {
+                        showStatusMessage("ไม่พบข้อมูลรถ", "warning");
+                        foundVehicle = null;
+                    } else {
+                        foundVehicle = foundDoc;
+                        document.getElementById("operationResultVin").textContent = foundVehicle.Vin;
+                        document.getElementById("operationResultModel").textContent = foundVehicle.ModelName;
+                        document.getElementById("operationResultColor").textContent = foundVehicle.Color;
+                        
+                        document.getElementById("operationResult").classList.remove("hidden");
+                        saveToQueueButton.classList.remove("hidden");
+                    }
+                        
+                } catch(e) {
+                    console.error("Operation search error:", e);
+                    showStatusMessage("เกิดข้อผิดพลาดในการค้นหารถ", "error");
+                } finally {
+                    showLoading("operation", false);
+                }
+            });
+
+            saveToQueueButton.addEventListener("click", async () => {
+                if (!selectedQueueId || !foundVehicle || !db || !currentUserId) {
+                    showStatusMessage("ข้อมูลไม่พร้อมบันทึก", "error");
+                    return;
+                }
+
+                try {
+                    const queueDocRef = ref(db, `${queuesCollectionPath()}/${selectedQueueId}`);
+                    
+                    const queueSnap = await get(queueDocRef);
+                    if (!queueSnap.exists()) {
+                        showStatusMessage("ไม่พบคิวงาน (อาจถูกลบ)", "error");
+                        return;
+                    }
+                    
+                    const queueData = queueSnap.val();
+                    const currentVins = queueData.vins || [];
+                    
+                    if (currentVins.includes(foundVehicle.Vin)) {
+                        showStatusMessage("รถคันนี้อยู่ในคิวแล้ว", "warning");
+                        clearOperationSearch();
+                        return;
+                    }
+                    
+                    currentVins.push(foundVehicle.Vin);
+                    
+                    const operationLog = {
+                        queueId: selectedQueueId,
+                        queueName: queueData.name || "N/A",
+                        userId: currentUserId,
+                        timestamp: serverTimestamp() 
+                    };
+
+                    const updates = {};
+                    
+                    updates[`${queuesCollectionPath()}/${selectedQueueId}/vins`] = currentVins;
+                    
+                    const vehicleHistoryPath = `artifacts/${appId}/public/data/2ps_tracking/${foundVehicle.Vin}/OperationHistory`;
+                    const newHistoryKey = push(ref(db, vehicleHistoryPath)).key; 
+                    updates[`${vehicleHistoryPath}/${newHistoryKey}`] = operationLog;
+                    
+                    updates[`artifacts/${appId}/public/data/2ps_tracking/${foundVehicle.Vin}/LastOperation`] = operationLog;
+
+                    await update(ref(db), updates);
+                    
+                    showStatusMessage(`เพิ่ม ${foundVehicle.Vin} เข้าคิว ${queueData.name} สำเร็จ`, "success");
+                    clearOperationSearch();
+
+                } catch (e) {
+                     console.error("Error saving to queue:", e);
+                    showStatusMessage("เกิดข้อผิดพลาดในการบันทึก", "error");
+                }
+            });
+        }
+        
+        function loadWorkQueuesForOperationTab() {
+            if (!db || !currentUserId) return;
+            
+            const queuesRef = ref(db, queuesCollectionPath());
+            
+            onValue(queuesRef, (snapshot) => {
+                const queueSelect = document.getElementById("operationQueueSelect");
+                if (!queueSelect) return;
+                
+                const currentSelection = queueSelect.value;
+                queueSelect.innerHTML = `<option value="">-- เลือกคิวงาน --</option>`; 
+                
+                if(snapshot.exists()) {
+                    snapshot.forEach(childSnapshot => {
+                        const queue = childSnapshot.val();
+                        const option = document.createElement("option");
+                        option.value = childSnapshot.key;
+                        option.textContent = queue.name;
+                        queueSelect.appendChild(option);
+                    });
+                }
+                
+                if (currentSelection) {
+                    queueSelect.value = currentSelection;
+                }
+            });
+        }
+        
+        function clearOperationSearch() {
+             document.getElementById("operationSearchVin").value = "";
+             document.getElementById("operationResult").classList.add("hidden");
+             document.getElementById("operationSaveButton").classList.add("hidden");
+             foundVehicle = null;
+        }
+
+        // --- Dashboard ---
+        function setupDashboardTab() {
+            const refreshButton = document.getElementById("refreshDashboardBtn");
+            if (refreshButton) {
+                refreshButton.addEventListener("click", () => {
+                    dashboardDataCache = null;
+                    lastDashboardFetch = 0;
+                    generateDashboard();
+                });
+            }
+        }
+
+        function renderCounts(elementId, data, title) {
+            const el = document.getElementById(elementId);
+            if (!el) return;
+
+            let html = `<h3 class="text-lg font-semibold text-gray-800 mb-3">${title}</h3><ul class="space-y-2 text-sm max-h-60 overflow-y-auto pr-2">`;
+            
+            const sortedData = Object.entries(data).sort(([,a],[,b]) => b-a);
+            
+            if (sortedData.length === 0) {
+                 html += `<li class="text-gray-500">ไม่พบข้อมูล</li>`;
+            } else {
+                sortedData.forEach(([key, value]) => {
+                    html += `
+                        <li class="flex justify-between items-center text-gray-700">
+                            <span class="truncate pr-2">${key}</span>
+                            <span class="font-semibold text-blue-600 bg-blue-100 rounded-full px-2.5 py-0.5">${value}</span>
+                        </li>
+                    `;
+                });
+            }
+            
+            el.innerHTML = html + "</ul>";
+        }
+
+        async function generateDashboard() {
+            showLoading("dashboard", true);
+            document.getElementById("dashboardContent").classList.add("hidden");
+            
+            try {
+                if (!dashboardDataCache) {
+                    console.log("Fetching new dashboard data...");
+                    const trackingRef = ref(db, `artifacts/${appId}/public/data/2ps_tracking`);
+                    const defectsRef = ref(db, `artifacts/${appId}/public/data/2ps_defects`);
+                    
+                    const [trackingSnap, defectsSnap] = await Promise.all([
+                        get(trackingRef),
+                        get(defectsRef)
+                    ]);
+
+                    let allTracking = [];
+                    if (trackingSnap.exists()) {
+                        allTracking = Object.values(trackingSnap.val());
+                    } else {
+                        console.warn("Dashboard: ไม่พบข้อมูล Tracking (No tracking data found), proceeding with empty dashboard.");
+                    }
+
+                    const defectsByVin = defectsSnap.val() || {};
+                    
+                    dashboardDataCache = { allTracking, defectsByVin };
+                    lastDashboardFetch = Date.now();
+                }
+
+                processDashboardData(dashboardDataCache);
+
+            } catch (error) {
+                console.error("Error generating dashboard:", error);
+                showStatusMessage(`ไม่สามารถโหลด Dashboard: ${error.message}`, "error");
+            } finally {
+                showLoading("dashboard", false);
+            }
+        }
+        
+        function processDashboardData(data) {
+            const { allTracking, defectsByVin } = data;
+            
+            const currentStock = allTracking.filter(car => !car.GateOutTimeStamp);
+            const currentStockVins = new Set(currentStock.map(car => car.Vin)); 
+
+            const stockStatusCounts = {};
+            const yardCounts = {};
+            const modelCounts = {};
+            const agingCounts = {
+                "0-30 วัน": 0,
+                "31-60 วัน": 0,
+                "61-90 วัน": 0,
+                "91+ วัน": 0,
+                "ไม่ทราบวันที่": 0
+            };
+            let totalDefectYard = 0;
+            let totalDefectFactory = 0;
+            const carsWithDefects = new Set();
+            const today = new Date();
+            
+            for (const car of currentStock) {
+                const stockStatus = car.StockOfStatus || "N/A";
+                stockStatusCounts[stockStatus] = (stockStatusCounts[stockStatus] || 0) + 1;
+                
+                const locationYard = car.LocationYard || "N/A";
+                yardCounts[locationYard] = (yardCounts[locationYard] || 0) + 1;
+                
+                const modelName = car.ModelName || "N/A";
+                modelCounts[modelName] = (modelCounts[modelName] || 0) + 1;
+                
+                const gateIn = car.GateInRayong;
+                if (gateIn) {
+                    try {
+                        const gateInDate = new Date(gateIn);
+                        const diffTime = Math.abs(today - gateInDate);
+                        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+
+                        if (diffDays <= 30) agingCounts["0-30 วัน"]++;
+                        else if (diffDays <= 60) agingCounts["31-60 วัน"]++;
+                        else if (diffDays <= 90) agingCounts["61-90 วัน"]++;
+                        else agingCounts["91+ วัน"]++;
+                    } catch(e) {
+                        agingCounts["ไม่ทราบวันที่"]++;
+                    }
+                } else {
+                    agingCounts["ไม่ทราบวันที่"]++;
+                }
+            }
+            
+            for (const vin of currentStockVins) {
+                if (defectsByVin[vin] && defectsByVin[vin].defects) {
+                    let hasDefect = false;
+                    defectsByVin[vin].defects.forEach(defect => {
+                        const sheetName = String(defect.SheetName || "").toLowerCase();
+                        if (sheetName.includes("yard")) {
+                            totalDefectYard++;
+                            hasDefect = true;
+                        } else if (sheetName.includes("factory")) {
+                            totalDefectFactory++;
+                            hasDefect = true;
+                        }
+                    });
+                    
+                    if(hasDefect) {
+                        carsWithDefects.add(vin);
+                    }
+                }
+            }
+
+            document.getElementById("dbTotalStock").textContent = currentStock.length;
+            
+            renderCounts("dbStockStatus", stockStatusCounts, "สรุปตาม Stock of Status");
+            renderCounts("dbYardCount", yardCounts, "สรุปตาม Location Yard");
+            renderCounts("dbModelCount", modelCounts, "สรุปตามรุ่นรถ");
+            renderCounts("dbAging", agingCounts, "สรุปตามเวลาที่อยู่ใน Yard");
+            
+            const defectEl = document.getElementById("dbDefectCount");
+            if (defectEl) {
+                defectEl.innerHTML = `
+                    <h3 class="text-lg font-semibold text-gray-800 mb-3">สรุป Defect (รถใน Stock)</h3>
+                    <ul class="space-y-3 text-sm">
+                        <li class="flex justify-between items-center p-3 bg-red-50 border border-red-200 rounded-lg">
+                            <span class="font-medium text-red-800">Defect-Factory</span>
+                            <span class="font-bold text-lg text-red-600">${totalDefectFactory}</span>
+                        </li>
+                        <li class="flex justify-between items-center p-3 bg-yellow-50 border border-yellow-200 rounded-lg">
+                            <span class="font-medium text-yellow-800">Defect-Yard</span>
+                            <span class="font-bold text-lg text-yellow-600">${totalDefectYard}</span>
+                        </li>
+                        <li class="flex justify-between items-center p-3 bg-gray-100 border border-gray-200 rounded-lg mt-4">
+                            <span class="font-medium text-gray-800">จำนวนรถที่มี Defect</span>
+                            <span class="font-bold text-lg text-gray-600">${carsWithDefects.size}</span>
+                        </li>
+                    </ul>
+                `;
+            }
+            
+            document.getElementById("dashboardContent").classList.remove("hidden");
+        }
+
+
+        document.addEventListener("DOMContentLoaded", () => {
+            switchTab('dashboard');
+            
+            setupAdminTab();
+            setupSearchTab();
+            setupWorkingSequenceTab();
+            setupOperationTab();
+            setupDashboardTab(); 
+            setupImageUpload(); // Setup new image listener
+
+            setupConnectionListener();
+
+            const sidebar = document.getElementById('sidebar');
+            const overlay = document.getElementById('sidebarOverlay');
+            const toggleBtn = document.getElementById('sidebarToggle');
+
+            if (toggleBtn && sidebar && overlay) {
+                toggleBtn.addEventListener('click', () => {
+                    sidebar.classList.toggle('-translate-x-full');
+                    overlay.classList.toggle('hidden');
+                });
+
+                overlay.addEventListener('click', () => {
+                    sidebar.classList.add('-translate-x-full');
+                    overlay.classList.add('hidden');
+                });
+            }
+        });
+
+    </script>
+    <style>
+        .sidebar-link.active {
+            @apply bg-blue-100 text-blue-600;
+        }
+        .sidebar-link {
+            @apply text-gray-600 hover:bg-gray-100;
+        }
+        .sidebar-queue-link {
+             @apply text-gray-600 hover:bg-gray-100;
+        }
+        
+        .dashboard-card {
+            @apply bg-white p-5 rounded-lg shadow-sm border border-gray-200;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 font-sans">
+
+    <!-- Sidebar Overlay -->
+    <div id="sidebarOverlay" class="fixed inset-0 bg-black/50 z-30 md:hidden hidden"></div>
+
+    <!-- Sidebar -->
+    <nav id="sidebar" class="fixed top-0 left-0 h-screen w-64 bg-white shadow-xl z-40 transform -translate-x-full md:translate-x-0 transition-transform duration-300 ease-in-out">
+        <div class="flex flex-col h-full">
+            <div class="px-6 py-5 border-b">
+                <h2 class="text-2xl font-bold text-gray-800">2PS Tracking</h2>
+            </div>
+            
+            <!-- Quick Search Bar (Sidebar) -->
+            <div class="px-4 pt-4 pb-2">
+                <div class="relative">
+                    <input type="text" id="globalSearchVin" placeholder="ค้นหา VIN ด่วน (กด Enter)..." 
+                           class="w-full pl-8 pr-4 py-2 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 bg-gray-50">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 absolute left-2.5 top-2.5 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                    </svg>
+                </div>
+            </div>
+            
+            <div class="flex-1 overflow-y-auto p-4 space-y-2">
+                <a href="#" onclick="event.preventDefault(); switchTab('dashboard')" data-tab-name="dashboard"
+                   class="sidebar-link flex items-center px-4 py-2 text-sm font-medium rounded-md group">
+                    <svg class="mr-3 h-6 w-6 text-gray-400 group-hover:text-gray-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="m2.25 12 8.954-8.955c.44-.439 1.152-.439 1.591 0L21.75 12M4.5 9.75v10.125c0 .621.504 1.125 1.125 1.125H9.75v-4.875c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125V21h4.125c.621 0 1.125-.504 1.125-1.125V9.75M8.25 21h8.25" />
+                    </svg>
+                    Dashboard
+                </a>
+                
+                <a href="#" onclick="event.preventDefault(); switchTab('search')" data-tab-name="search"
+                   class="sidebar-link flex items-center px-4 py-2 text-sm font-medium rounded-md group">
+                   <svg class="mr-3 h-6 w-6 text-gray-400 group-hover:text-gray-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
+                    </svg>
+                    ค้นหาข้อมูล
+                </a>
+                
+                <a href="#" onclick="event.preventDefault(); switchTab('sequence')" data-tab-name="sequence"
+                   class="sidebar-link flex items-center px-4 py-2 text-sm font-medium rounded-md group">
+                    <svg class="mr-3 h-6 w-6 text-gray-400 group-hover:text-gray-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M10.125 2.25h-4.5c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125v-9M10.125 2.25h.375c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125h-4.5v-1.5c0-.621.504-1.125 1.125-1.125h3.375Z" />
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 6.75h4.5v4.5m0-4.5-5.625 5.625" />
+                    </svg>
+                    Working Sequence
+                </a>
+                
+                <a href="#" onclick="event.preventDefault(); switchTab('operation')" data-tab-name="operation"
+                   class="sidebar-link flex items-center px-4 py-2 text-sm font-medium rounded-md group">
+                    <svg class="mr-3 h-6 w-6 text-gray-400 group-hover:text-gray-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75" />
+                    </svg>
+                    Operation
+                </a>
+                
+                <a href="#" onclick="event.preventDefault(); switchTab('admin')" data-tab-name="admin"
+                   class="sidebar-link flex items-center px-4 py-2 text-sm font-medium rounded-md group">
+                    <svg class="mr-3 h-6 w-6 text-gray-400 group-hover:text-gray-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.623 0-1.604-.38-3.126-1.02-4.498A11.959 11.959 0 0 1 12 2.714Z" />
+                    </svg>
+                    Admin
+                </a>
+                
+                <div class="pt-4">
+                    <h3 class="px-3 text-xs font-semibold uppercase text-gray-500 tracking-wider" id="queue-list-title">
+                        คิวงาน (Queues)
+                    </h3>
+                    <ul id="sidebarQueueList" class="mt-2 space-y-1">
+                        <li class="px-3 py-2 text-xs text-gray-500">กำลังโหลด...</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <div class="p-4 border-t">
+                <div id="connectionStatus" class="flex items-center p-2 bg-gray-100 rounded-full shadow-sm">
+                    <div id="connectionDot" class="w-3 h-3 bg-gray-400 rounded-full mr-2 animate-pulse"></div>
+                    <span id="connectionText" class="text-sm font-medium text-gray-700">กำลังเชื่อมต่อ...</span>
+                </div>
+            </div>
+        </div>
+    </nav>
+
+
+    <div id="statusMessage" class="fixed top-0 left-0 right-0 p-3 text-white text-center z-50 opacity-0 transition-opacity duration-500 hidden">
+        ข้อความสถานะ
+    </div>
+
+    <main class="md:ml-64 p-4 md:p-6">
+        
+        <header class="md:hidden flex justify-between items-center mb-4">
+            <h1 class="text-3xl font-bold text-gray-800">2PS Tracking</h1>
+            <button id="sidebarToggle" class="p-2 text-gray-500 rounded-md hover:bg-gray-100">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-6 h-6">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-3.75 5.25h-9.75" />
+                </svg>
+            </button>
+        </header>
+
+        <div id="dashboard" data-tab class="hidden space-y-6">
+            <div class="flex justify-between items-center">
+                <h2 class="text-2xl font-semibold text-gray-800">ภาพรวมสต็อก (รถที่ยังไม่ Gate Out)</h2>
+                <button id="refreshDashboardBtn" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out inline-flex items-center">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 mr-2" viewBox="0 0 20 20" fill="currentColor">
+                        <path fill-rule="evenodd" d="M4 2a1 1 0 011 1v2.101a7.002 7.002 0 0111.601 2.566 1 1 0 11-1.885.666A5.002 5.002 0 005.999 7H9a1 1 0 110 2H4a1 1 0 01-1-1V3a1 1 0 011-1zm.004 9.057a1 1 0 011.885.666A5.002 5.002 0 0014.001 13H11a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0v-2.101a7.002 7.002 0 01-11.601-2.566 1 1 0 01.666-1.885z" clip-rule="evenodd" />
+                    </svg>
+                    Refresh
+                </button>
+            </div>
+
+            <div id="dashboardLoader" class="hidden text-center p-10">
+                <div class="w-8 h-8 border-t-2 border-blue-500 border-solid rounded-full animate-spin mx-auto"></div>
+                <p class="mt-3 text-gray-600">กำลังประมวลผลข้อมูล Dashboard...</p>
+            </div>
+            
+            <div id="dashboardContent" class="hidden space-y-6">
+                <div class="bg-white p-6 rounded-lg shadow-sm border border-blue-200">
+                    <h3 class="text-sm font-medium text-blue-800 uppercase tracking-wide">จำนวนรถทั้งหมดในสต็อก</h3>
+                    <p id="dbTotalStock" class="text-5xl font-bold text-blue-600 mt-2">0</p>
+                </div>
+                
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    <div class="dashboard-card" id="dbStockStatus">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-3">สรุปตาม Stock of Status</h3>
+                        <p class="text-gray-500">กำลังโหลด...</p>
+                    </div>
+                    
+                    <div class="dashboard-card" id="dbYardCount">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-3">สรุปตาม Location Yard</h3>
+                        <p class="text-gray-500">กำลังโหลด...</p>
+                    </div>
+
+                    <div class="dashboard-card" id="dbDefectCount">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-3">สรุป Defect (รถใน Stock)</h3>
+                        <p class="text-gray-500">กำลังโหลด...</p>
+                    </div>
+                    
+                    <div class="dashboard-card lg:col-span-2" id="dbModelCount">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-3">สรุปตามรุ่นรถ</h3>
+                        <p class="text-gray-500">กำลังโหลด...</p>
+                    </div>
+
+                    <div class="dashboard-card" id="dbAging">
+                        <h3 class="text-lg font-semibold text-gray-800 mb-3">สรุปตามเวลาที่อยู่ใน Yard</h3>
+                        <p class="text-gray-500">กำลังโหลด...</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div id="admin" data-tab class="hidden space-y-6">
+            <div class="bg-white p-6 rounded-lg shadow-sm">
+                <h2 class="text-xl font-semibold mb-4 text-gray-700">อัปโหลดข้อมูลหลัก (2PS Tracking)</h2>
+                <p class="text-sm text-gray-600 mb-4">
+                    เลือกไฟล์ Excel/CSV ที่มีข้อมูลการติดตามหลัก ระบบจะอ่านข้อมูลจาก Sheet แรกเท่านั้น
+                </p>
+                <div class="flex items-center space-x-4">
+                    <input type="file" id="fileInput" accept=".xlsx, .xls, .csv" class="block w-full text-sm text-gray-500
+                        file:mr-4 file:py-2 file:px-4
+                        file:rounded-md file:border-0
+                        file:text-sm file:font-semibold
+                        file:bg-blue-50 file:text-blue-700
+                        hover:file:bg-blue-100">
+                    <button id="uploadButton" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out">
+                        อัปโหลด
+                    </button>
+                </div>
+                <div id="adminLoader" class="hidden w-full bg-gray-200 rounded-full h-2.5 mt-3">
+                    <div class="bg-blue-600 h-2.5 rounded-full animate-pulse" style="width: 100%"></div>
+                </div>
+                <p id="uploadStatus" class="text-sm text-gray-500 mt-2"></p>
+            </div>
+            
+            <div class="bg-white p-6 rounded-lg shadow-sm">
+                <h2 class="text-xl font-semibold mb-4 text-gray-700">อัปโหลดข้อมูล Defect</h2>
+                <p class="text-sm text-gray-600 mb-4">
+                    เลือกไฟล์ Excel/CSV ที่มีข้อมูล Defect
+                    ระบบจะพยายามอ่านข้อมูลจาก Sheet ทั้งหมดที่พบในไฟล์ (โดยค้นหาคอลัมน์ 'Vin')
+                </p>
+                <div class="flex items-center space-x-4">
+                    <input type="file" id="defectFileInput" accept=".xlsx, .xls, .csv" class="block w-full text-sm text-gray-500
+                        file:mr-4 file:py-2 file:px-4
+                        file:rounded-md file:border-0
+                        file:text-sm file:font-semibold
+                        file:bg-green-50 file:text-green-700
+                        hover:file:bg-green-100">
+                    <button id="defectUploadButton" class="bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out">
+                        อัปโหลด
+                    </button>
+                </div>
+                <div id="adminDefectLoader" class="hidden w-full bg-gray-200 rounded-full h-2.5 mt-3">
+                    <div class="bg-green-600 h-2.5 rounded-full animate-pulse" style="width: 100%"></div>
+                </div>
+                <p id="defectUploadStatus" class="text-sm text-gray-500 mt-2"></p>
+            </div>
+        </div>
+
+        <div id="search" data-tab class="hidden">
+            
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                
+                <div class="md:col-span-1 bg-white p-6 rounded-lg shadow-sm">
+                    <h2 class="text-xl font-semibold mb-4 text-gray-700">คิวงาน (Work Queue)</h2>
+                    <p class="text-sm text-gray-600 mb-3">
+                        วางเลข Vin หรือ Motor No. ที่ต้องการค้นหา (คั่นด้วยเว้นวรรค, คอมม่า, หรือขึ้นบรรทัดใหม่)
+                    </p>
+                    <textarea id="workQueueInput" rows="10" class="w-full p-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="Paste VINs here..."></textarea>
+                    <button id="workQueueFilterButton" class="w-full mt-3 bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out">
+                        ใช้คิวนี้ค้นหา
+                    </button>
+                </div>
+                
+                <div class="md:col-span-2 space-y-6">
+                    <div class="bg-white p-6 rounded-lg shadow-sm">
+                        <h2 class="text-xl font-semibold mb-4 text-gray-700">ค้นหาขั้นสูง</h2>
+                        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                            <input type="text" id="searchVin" placeholder="Vin (ขึ้นต้นด้วย / 5 ตัวท้าย)" class="p-2 border border-gray-300 rounded-md">
+                            <input type="text" id="searchMotorNo" placeholder="Motor No. (ค้นหาแบบขึ้นต้นด้วย)" class="p-2 border border-gray-300 rounded-md">
+                            <input type="text" id="searchDealerCode" placeholder="Dealer Code" class="p-2 border border-gray-300 rounded-md">
+                            <input type="text" id="searchFinalStatus" placeholder="Final Status" class="p-2 border border-gray-300 rounded-md">
+                            <input type="text" id="searchLocationYard" placeholder="Location Yard" class="p-2 border border-gray-300 rounded-md">
+                            <input type="text" id="searchStockOfStatus" placeholder="Stock of Status" class="p-2 border border-gray-300 rounded-md">
+                        </div>
+                        <div class="mt-4 flex space-x-2">
+                            <button id="searchButton" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out">
+                                ค้นหา
+                            </button>
+                            <button id="clearButton" class="bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out">
+                                ล้างค่า
+                            </button>
+                            <div id="searchLoader" class="hidden w-5 h-5 border-t-2 border-blue-500 border-solid rounded-full animate-spin mt-2 ml-2"></div>
+                        </div>
+                    </div>
+                    
+                    <div class="bg-white rounded-lg shadow-sm overflow-hidden">
+                        <div class="flex justify-between items-center p-4 border-b">
+                            <h2 class="text-xl font-semibold text-gray-700">ผลการค้นหา</h2>
+                            <div class="flex items-center space-x-2">
+                                <span id="resultsCount" class="text-sm font-medium text-gray-600">-</span>
+                                <button id="exportButton" class="bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-3 rounded-md shadow-sm text-sm inline-flex items-center">
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 mr-1.5" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fill-rule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clip-rule="evenodd" />
+                                    </svg>
+                                    Export Excel
+                                </button>
+                            </div>
+                        </div>
+                        <div class="overflow-x-auto">
+                            <table class="min-w-full divide-y divide-gray-200">
+                                <thead class="bg-gray-50">
+                                    <tr>
+                                        <script>
+                                            const headers = [
+                                                "No", "Match Tax/Shuttle", "Vin", "Model name", "Motor no.", "Engine No.",
+                                                "Model Code", "Model", "Color", "battery", "company", "Status", "PDI Date Stamp",
+                                                "RE PDI Date #1", "RE PDI Date #2", "RE PDI Date #3", "RE PDI Date #4",
+                                                "RE PDI Date #5", "RE PDI Date #6", "RE PDI Date #7", "RE PDI Date #8",
+                                                "OK date", "Vin OfStatus", "Gate In (Rayong yard)", "Final check date",
+                                                "Final Status", "Location yard", "Status Tax", "Stock of Status",
+                                                "Gate Out time stamp", "Grouping Number", "Allocation Date", "Dealer Code",
+                                                "Dealer Location", "Tailer Liceance", "Tailer Company", "storage Yard",
+                                                "Move from", "Transfer", "Remark", "Aging PM", "PM1", "PM2", "PM3",
+                                                "PM4", "PM5", "PM6", "PM7", "PM8"
+                                            ];
+                                            document.write(headers.map(h => `<th scope="col" class="px-2 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider whitespace-nowrap">${h}</th>`).join(''));
+                                        </script>
+                                    </tr>
+                                </thead>
+                                <tbody id="resultsTableBody" class="bg-white divide-y divide-gray-200">
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+                
+            </div> 
+            
+        </div> 
+
+        <div id="sequence" data-tab class="hidden">
+            <div class="bg-white p-6 rounded-lg shadow-sm">
+                <div class="flex justify-between items-center mb-4">
+                    <h2 class="text-xl font-semibold text-gray-700">จัดการคิวงาน (Working Sequences)</h2>
+                    <button id="createQueueBtn" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out">
+                        + สร้างคิวงาน
+                    </button>
+                </div>
+                
+                <ul id="workQueueList" class="space-y-3">
+                    <li class="text-gray-500">กำลังโหลด...</li>
+                </ul>
+            </div>
+        </div>
+        
+        <div id="operation" data-tab class="hidden">
+            <div class="bg-white p-6 rounded-lg shadow-sm max-w-2xl mx-auto">
+                <h2 class="text-xl font-semibold text-gray-700 mb-4">Operation</h2>
+                
+                <div class="mb-4">
+                    <label for="operationQueueSelect" class="block text-sm font-medium text-gray-700 mb-1">เลือกคิวงานที่จะทำ:</label>
+                    <select id="operationQueueSelect" class="w-full p-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <option value="">-- กำลังโหลดคิวงาน --</option>
+                    </select>
+                </div>
+                
+                <div id="operationSearchArea" class="hidden space-y-4 pt-4 border-t">
+                    <label for="operationSearchVin" class="block text-sm font-medium text-gray-700">ค้นหารถ (ป้อน VIN 5 ตัวท้าย หรือ VIN เต็ม):</label>
+                    <div class="flex space-x-2">
+                        <input type="text" id="operationSearchVin" placeholder="Search VIN..." class="flex-grow p-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
+                        <button id="operationSearchButton" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md shadow-sm">
+                            ค้นหารถ
+                        </button>
+                        <div id="operationLoader" class="hidden w-5 h-5 border-t-2 border-blue-500 border-solid rounded-full animate-spin mt-2 ml-2"></div>
+                    </div>
+                    
+                    <div id="operationResult" class="hidden p-4 bg-gray-50 rounded-md border">
+                        <h4 class="font-semibold text-gray-800">ข้อมูลรถที่พบ:</h4>
+                        <p class="text-sm"><strong>VIN:</strong> <span id="operationResultVin"></span></p>
+                        <p class="text-sm"><strong>Model:</strong> <span id="operationResultModel"></span></p>
+                        <p class="text-sm"><strong>Color:</strong> <span id="operationResultColor"></span></p>
+                    </div>
+                    
+                    <button id="operationSaveButton" class="hidden w-full bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded-md shadow-sm">
+                        บันทึกเข้าคิวงานนี้
+                    </button>
+                </div>
+                
+            </div>
+        </div>
+
+    </main> 
+
+    <div id="detailModal" class="hidden fixed inset-0 z-40 bg-black bg-opacity-50 overflow-y-auto" onclick="closeModal()">
+        <div class="relative max-w-4xl mx-auto my-12" onclick="event.stopPropagation()">
+            <div class="bg-white rounded-lg shadow-xl relative">
+                
+                <div class="flex justify-between items-center p-5 border-b">
+                    <h3 class="text-2xl font-semibold text-gray-800">รายละเอียดข้อมูลรถ</h3>
+                    <button onclick="closeModal()" class="text-gray-400 hover:text-gray-600">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
+
+                <div id="modalLoader" class="hidden p-8 text-center">
+                    <div class="w-8 h-8 border-t-2 border-blue-500 border-solid rounded-full animate-spin mx-auto"></div>
+                    <p class="mt-3 text-gray-600">กำลังดึงข้อมูล...</p>
+                </div>
+
+                <div id="detailModalContent" class="p-6 space-y-6 hidden">
+                    
+                    <div id="modalCardMainInfo" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">ข้อมูลรถหลัก</h4>
+                        <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
+                            <div><span class="font-medium text-gray-500">VIN:</span> <span id="modalVin" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Model:</span> <span id="modalModelName" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Motor No.:</span> <span id="modalMotorNo" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Engine No.:</span> <span id="modalEngineNo" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Color:</span> <span id="modalColor" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Model Code:</span> <span id="modalModelCode" class="text-gray-900"></span></div>
+                        </div>
+                    </div>
+                    
+                    <!-- NEW: Images Section -->
+                    <div id="modalCardImages" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2 flex justify-between items-center">
+                            <span>รูปภาพ (Images)</span>
+                            <span class="text-xs font-normal text-gray-500">เก็บที่ gs://masternyb.../MASTER</span>
+                        </h4>
+                        
+                        <div id="modalImageList" class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4 min-h-[100px]">
+                            <!-- Image Items will be injected here -->
+                            <p class="text-xs text-gray-400 col-span-2">ไม่มีรูปภาพ</p>
+                        </div>
+                        
+                        <div class="mt-4 border-t pt-3">
+                            <label class="block text-sm font-medium text-gray-700 mb-2">เพิ่มรูปภาพ:</label>
+                            <div class="flex items-center space-x-2">
+                                <input type="file" id="modalImageInput" multiple accept="image/*" class="text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100">
+                                <button id="modalUploadBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-md text-sm transition-colors">
+                                    อัปโหลด
+                                </button>
+                            </div>
+                            <p id="modalImageStatus" class="text-xs text-gray-500 mt-1"></p>
+                        </div>
+                    </div>
+
+                    <div id="modalCardDefectList" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">รายการ Defect</h4>
+                        <div id="modalDefectList" class="space-y-2">
+                        </div>
+                    </div>
+
+                    <div id="modalCardOperationHistory" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">ประวัติ Operation</h4>
+                        <div id="modalOperationHistoryList" class="space-y-2 max-h-48 overflow-y-auto">
+                        </div>
+                    </div>
+
+                    <div id="modalCardUpdateHistory" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">ประวัติการอัปเดต (จาก Excel)</h4>
+                        <div id="modalUpdateHistoryList" class="space-y-2 max-h-48 overflow-y-auto">
+                        </div>
+                    </div>
+                    
+                    <div id="modalCardStatus" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">สถานะและตำแหน่ง</h4>
+                        <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
+                            <div><span class="font-medium text-gray-500">Final Status:</span> <span id="modalFinalStatus" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Stock of Status:</span> <span id="modalStockOfStatus" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Location Yard:</span> <span id="modalLocationYard" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Storage Yard:</span> <span id="modalStorageYard" class="text-gray-900"></span></div>
+                        </div>
+                    </div>
+                    
+                    <div id="modalCardDates" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">วันที่สำคัญ</h4>
+                        <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
+                            <div><span class="font-medium text-gray-500">Gate In (Rayong):</span> <span id="modalGateIn" class="text-gray-900 font-mono"></span></div>
+                            <div><span class="font-medium text-gray-500">Gate Out:</span> <span id="modalGateOut" class="text-gray-900 font-mono"></span></div>
+                            <div><span class="font-medium text-gray-500">Final Check:</span> <span id="modalFinalCheck" class="text-gray-900 font-mono"></span></div>
+                            <div><span class="font-medium text-gray-500">Allocation Date:</span> <span id="modalAllocationDate" class="text-gray-900 font-mono"></span></div>
+                        </div>
+                    </div>
+
+                    <div id="modalCardPDI" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">PDI</h4>
+                        <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
+                            <div><span class="font-medium text-gray-500">PDI Date:</span> <span id="modalPDIDate" class="text-gray-900 font-mono"></span></div>
+                            <div><span class="font-medium text-gray-500">OK Date:</span> <span id="modalOKDate" class="text-gray-900 font-mono"></span></div>
+                            <div><span class="font-medium text-gray-500">Re-PDI #1:</span> <span id="modalRePDI1" class="text-gray-900 font-mono"></span></div>
+                        </div>
+                    </div>
+                    
+                    <div id="modalCardDealer" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">ดีลเลอร์และการขนส่ง</h4>
+                        <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
+                            <div><span class="font-medium text-gray-500">Dealer Code:</span> <span id="modalDealerCode" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Dealer Location:</span> <span id="modalDealerLocation" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Trailer License:</span> <span id="modalTrailerLicense" class="text-gray-900"></span></div>
+                            <div><span class="font-medium text-gray-500">Trailer Company:</span> <span id="modalTrailerCompany" class="text-gray-900"></span></div>
+                        </div>
+                    </div>
+
+                    <div id="modalCardMisc" class="border border-gray-200 rounded-lg p-4 transition-all duration-300">
+                        <h4 class="text-lg font-semibold text-gray-700 mb-3 border-b pb-2">อื่นๆ</h4>
+                        <div class="grid grid-cols-2 md:grid-cols-3 gap-4 text-sm">
+                            <div><span class="font-medium text-gray-500">Match Tax/Shuttle:</span> <span id="modalMatchTax" class="text-gray-900 font-mono"></span></div>
+                            <div><span class="font-medium text-gray-500">Grouping Number:</span> <span id="modalGrouping" class="text-gray-900"></span></div>
+                            <div class="col-span-2"><span class="font-medium text-gray-500">Remark:</span> <span id="modalRemark" class="text-gray-900"></span></div>
+                        </div>
+                    </div>
+
+                </div>
+                
+                <div class="p-4 bg-gray-50 border-t text-right">
+                    <button onclick="closeModal()" class="bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-md shadow-sm transition duration-150 ease-in-out">
+                        ปิด
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <div id="newQueueModal" class="hidden fixed inset-0 z-50 bg-black bg-opacity-50 overflow-y-auto flex items-center justify-center">
+        <div class="bg-white rounded-lg shadow-xl p-6 max-w-sm w-full">
+            <h3 class="text-xl font-semibold mb-4">สร้างคิวงานใหม่</h3>
+            <label for="newQueueName" class="block text-sm font-medium text-gray-700 mb-1">ชื่อคิวงาน:</label>
+            <input type="text" id="newQueueName" class="w-full p-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
+            <div class="mt-4 flex justify-end space-x-2">
+                <button id="cancelQueueBtn" class="bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-md">
+                    ยกเลิก
+                </button>
+                <button id="saveQueueBtn" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md">
+                    บันทึก
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <div id="editQueueModal" class="hidden fixed inset-0 z-50 bg-black bg-opacity-50 overflow-y-auto flex items-center justify-center">
+        <div class="bg-white rounded-lg shadow-xl p-6 max-w-lg w-full">
+            <h3 class="text-xl font-semibold mb-4">แก้ไขคิวงาน: <span id="editQueueName" class="text-blue-600"></span></h3>
+            <label for="editQueueVins" class="block text-sm font-medium text-gray-700 mb-1">รายการ VINs (วาง/แก้ไข):</label>
+            <textarea id="editQueueVins" rows="12" class="w-full p-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="Paste VINs here..."></textarea>
+            <div class="mt-4 flex justify-end space-x-2">
+                <button id="cancelEditQueueBtn" class="bg-gray-500 hover:bg-gray-600 text-white font-bold py-2 px-4 rounded-md">
+                    ยกเลิก
+                </button>
+                <button id="saveEditQueueBtn" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded-md">
+                    บันทึกการเปลี่ยนแปลง
+                </button>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
